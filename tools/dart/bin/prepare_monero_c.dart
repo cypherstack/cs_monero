@@ -45,5 +45,16 @@ void main() async {
       '--whitespace=nowarn',
       moneroAVPatchPath,
     ]);
+
+    // Pass nettype to wallet2_api as a NetworkType. As an int it selects the
+    // deprecated bool testnet overloads, which treat stagenet as testnet.
+    final moneroNettypePatchPath =
+        '$envProjectDir/patches/fix-monero-nettype.patch';
+    l('Applying fix-monero-nettype.patch to monero_c...');
+    await runAsync('git', [
+      'apply',
+      '--whitespace=nowarn',
+      moneroNettypePatchPath,
+    ]);
   }
 }
