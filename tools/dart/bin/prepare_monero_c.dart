@@ -7,54 +7,42 @@ void main() async {
   await createBuildDirs();
 
   final moneroCDir = Directory(envMoneroCDir);
-  if (moneroCDir.existsSync()) {
-    // TODO: something?
-    l("monero_c dir already exists");
-    return;
-  } else {
-    // Change directory to BUILD_DIR
+  if (!moneroCDir.existsSync()) {
     Directory.current = envBuildDir;
+    await runAsync('git', ['clone', kMoneroCRepo]);
 
-    // Clone the monero_c repository
-    await runAsync('git', [
-      'clone',
-      kMoneroCRepo,
-    ]);
-
-    // Change directory to MONERO_C_DIR
     Directory.current = moneroCDir;
-
-    // Checkout specific commit and reset
     await runAsync('git', ['checkout', kMoneroCHash]);
-    await runAsync('git', ['reset', '--hard']);
-
-    // Update submodules
     await runAsync(
       'git',
       ['submodule', 'update', '--init', '--force', '--recursive'],
     );
-
-    // Apply patches
     await runAsync('./apply_patches.sh', ['monero']);
+  }
 
-    // Apply AV patches to monero_c.
-    final moneroAVPatchPath = '$envProjectDir/patches/fix-monero-av.patch';
-    l('Applying fix-monero-av.patch to monero_c...');
-    await runAsync('git', [
-      'apply',
-      '--whitespace=nowarn',
-      moneroAVPatchPath,
-    ]);
+  Directory.current = moneroCDir;
+  final head = await Process.run('git', ['rev-parse', 'HEAD']);
+  if (head.exitCode != 0 ||
+      head.stdout.toString().trim() != kMoneroCHash ||
+      !File('monero/.patch-applied').existsSync()) {
+    throw StateError(
+      'Expected a prepared monero_c checkout at $kMoneroCHash. '
+      'Move $envMoneroCDir aside and rerun to prepare a clean checkout.',
+    );
+  }
 
-    // Pass nettype to wallet2_api as a NetworkType. As an int it selects the
-    // deprecated bool testnet overloads, which treat stagenet as testnet.
-    final moneroNettypePatchPath =
-        '$envProjectDir/patches/fix-monero-nettype.patch';
-    l('Applying fix-monero-nettype.patch to monero_c...');
-    await runAsync('git', [
+  for (final name in ['fix-monero-av.patch', 'fix-monero-nettype.patch']) {
+    final patch = '$envProjectDir/patches/$name';
+    final applied = await Process.run('git', [
       'apply',
-      '--whitespace=nowarn',
-      moneroNettypePatchPath,
+      '--reverse',
+      '--check',
+      patch,
     ]);
+    if (applied.exitCode == 0) continue;
+
+    // A normal git apply fails atomically on conflicting or partial patches.
+    l('Applying $name to monero_c...');
+    await runAsync('git', ['apply', '--whitespace=nowarn', patch]);
   }
 }
