@@ -788,3 +788,29 @@ List<Map<String, String>> transactionTransfers(Pointer<Void> info) =>
       },
       growable: false,
     );
+
+int pendingCount(Pointer<Void> pending) =>
+    bindings.MONERO_PendingTransaction_txCount(pending);
+
+List<int> pendingAccounts(Pointer<Void> pending) {
+  // The pinned vector helper does not terminate an empty vector.
+  if (pendingCount(pending) == 0) return const [];
+  final raw = convertAndFree(
+    bindings.MONERO_PendingTransaction_subaddrAccount(
+      pending,
+      defaultSeparator,
+    ).cast<Utf8>(),
+  );
+  return raw.split(defaultSeparatorStr).map(int.parse).toList(growable: false);
+}
+
+// The original 1.3.0 libraries do not expose wallet2's destructor. Keep this
+// lookup optional until all platforms ship it. MONERO_free only frees buffers.
+const _disposeSymbol = 'MONERO_Wallet_disposeTransaction';
+final _dispose = nativeLibrary.providesSymbol(_disposeSymbol)
+    ? nativeLibrary.lookupFunction<Void Function(Pointer<Void>, Pointer<Void>),
+        void Function(Pointer<Void>, Pointer<Void>)>(_disposeSymbol)
+    : null;
+
+void disposeTransaction(Pointer<Void> wallet, Pointer<Void> pending) =>
+    _dispose?.call(wallet, pending);

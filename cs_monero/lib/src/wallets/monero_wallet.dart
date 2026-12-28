@@ -1051,49 +1051,17 @@ class MoneroWallet extends Wallet {
     List<Output>? preferredInputs,
     String paymentId = "",
     bool sweep = false,
-  }) async {
-    final List<String>? processedInputs;
-    if (preferredInputs != null) {
-      processedInputs = await checkAndProcessInputs(
-        inputs: preferredInputs,
-        sendAmount: output.amount,
+  }) =>
+      createTxMultiDest(
+        outputs: [output],
+        priority: priority,
+        accountIndex: accountIndex,
+        preferredInputs: preferredInputs,
+        paymentId: paymentId,
         sweep: sweep,
       );
-    } else {
-      processedInputs = null;
-    }
-    final inputsToUse = preferredInputs ?? <Output>[];
 
-    try {
-      final pending = await _worker.runTask<Map<String, dynamic>>(
-        Task(
-          func: FuncName.createTransaction,
-          args: {
-            "wp": _getWalletPointer(),
-            "addr": output.address,
-            "amt": output.amount.toInt(),
-            "acc": accountIndex,
-            "prio": priority.value,
-            "pid": paymentId,
-            "sweep": sweep,
-            "kis": inputsToUse.map((e) => e.keyImage).toList(),
-          },
-        ),
-      );
-
-      return PendingTransaction(
-        amount: BigInt.from(pending["amount"] as int),
-        fee: BigInt.from(pending["fee"] as int),
-        txids: pending["txids"] as List<String>,
-        hexes: pending["hexes"] as List<String>,
-        pointerAddress: pending["pointerAddress"] as int,
-      );
-    } finally {
-      if (processedInputs != null) {
-        await postProcessInputs(keyImages: processedInputs);
-      }
-    }
-  }
+  final _pending = Set<PendingTransaction>.identity();
 
   @override
   Future<PendingTransaction> createTxMultiDest({
@@ -1104,61 +1072,65 @@ class MoneroWallet extends Wallet {
     List<Output>? preferredInputs,
     bool sweep = false,
   }) async {
-    final List<String>? processedInputs;
-    if (preferredInputs != null) {
-      processedInputs = await checkAndProcessInputs(
-        inputs: preferredInputs,
-        sendAmount: outputs.map((e) => e.amount).fold(
-              BigInt.zero,
-              (p, e) => p + e,
-            ),
-        sweep: sweep,
-      );
-    } else {
-      processedInputs = null;
+    if (outputs.isEmpty || (sweep && outputs.length != 1)) {
+      throw ArgumentError('Invalid number of destinations');
     }
-    final inputsToUse = preferredInputs ?? <Output>[];
-
-    try {
-      final pending = await _worker.runTask<Map<String, dynamic>>(
-        Task(
-          func: FuncName.createTransactionMultiDest,
-          args: {
-            "wp": _getWalletPointer(),
-            "addrs": outputs.map((e) => e.address).toList(),
-            "amts": outputs.map((e) => e.amount.toInt()).toList(),
-            "acc": accountIndex,
-            "prio": priority.value,
-            "pid": paymentId,
-            "sweep": sweep,
-            "kis": inputsToUse.map((e) => e.keyImage).toList(),
-          },
-        ),
-      );
-
-      return PendingTransaction(
-        amount: BigInt.from(pending["amount"] as int),
-        fee: BigInt.from(pending["fee"] as int),
-        txids: pending["txids"] as List<String>,
-        hexes: pending["hexes"] as List<String>,
-        pointerAddress: pending["pointerAddress"] as int,
-      );
-    } finally {
-      if (processedInputs != null) {
-        await postProcessInputs(keyImages: processedInputs);
+    for (final output in outputs) {
+      if (output.address.isEmpty ||
+          output.address.contains(';') ||
+          output.address.contains('\x00') ||
+          output.amount.isNegative ||
+          !output.amount.isValidInt ||
+          (output.amount == BigInt.zero && !sweep)) {
+        throw ArgumentError('Invalid destination or amount');
       }
     }
+    final pending = await _worker.runTask<PendingTransaction>(
+      Task(
+        func: FuncName.createTransaction,
+        args: {
+          'wp': _getWalletPointer(),
+          'outputs': outputs,
+          'acc': accountIndex,
+          'prio': priority.value,
+          'pid': paymentId,
+          'sweep': sweep,
+          'inputs': preferredInputs,
+        },
+      ),
+    );
+    if (isClosing || isClosed()) {
+      throw StateError('Wallet closed while preparing payment');
+    }
+    _pending.add(pending);
+    return pending;
   }
 
   @override
-  Future<bool> commitTx(PendingTransaction tx) => _worker.runTask(
-        Task(
-          func: FuncName.commitTx,
-          args: {
-            "ptr": tx.pointerAddress,
-          },
-        ),
-      );
+  Future<bool> commitTx(PendingTransaction tx) => _finishTx(tx, true);
+
+  @override
+  Future<void> discardTx(PendingTransaction tx) async {
+    await _finishTx(tx, false);
+  }
+
+  Future<bool> _finishTx(PendingTransaction tx, bool broadcast) async {
+    final pointer = _getWalletPointer();
+    if (!_pending.remove(tx)) {
+      throw StateError('Draft does not belong to this wallet or was consumed');
+    }
+    return _worker.runTask<bool>(
+      Task(
+        func: FuncName.finishTx,
+        args: {
+          'wp': pointer,
+          'ptr': tx.pointerAddress,
+          'acc': tx.accountIndex,
+          'broadcast': broadcast,
+        },
+      ),
+    );
+  }
 
   @override
   Future<String> signMessage(
@@ -1296,6 +1268,7 @@ class MoneroWallet extends Wallet {
           },
         ),
       );
+      _pending.clear();
       _walletPointer = null;
       _worker.dispose();
     } catch (_) {

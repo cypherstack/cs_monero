@@ -9,6 +9,10 @@ import '../ffi_bindings/monero_wallet_manager_bindings.dart' as xmr_wm_ffi;
 import '../logging.dart';
 import '../models/account.dart';
 import '../models/address.dart';
+import '../models/output.dart';
+import '../models/pending_transaction.dart';
+import '../models/recipient.dart';
+import 'input_selection.dart';
 import 'account_history.dart';
 
 enum FuncName {
@@ -58,8 +62,7 @@ enum FuncName {
   freezeOutput,
   thawOutput,
   createTransaction,
-  createTransactionMultiDest,
-  commitTx,
+  finishTx,
   signMessage,
   verifyMessage,
   validateAddress,
@@ -269,7 +272,8 @@ class Worker {
 
   static dynamic _executeTask(Task task) {
     final args = task.args;
-    if (args['acc'] case final int account) {
+    if (args['acc'] case final int account
+        when task.func != FuncName.finishTx) {
       final wallet = Pointer<Void>.fromAddress(args['wp'] as int);
       RangeError.checkValueInInterval(
         account,
@@ -278,8 +282,7 @@ class Worker {
         'accountIndex',
       );
     }
-    if (task.func == FuncName.createTransaction ||
-        task.func == FuncName.createTransactionMultiDest) {
+    if (task.func == FuncName.createTransaction) {
       if (_isViewOnly(args)) {
         throw StateError('Cannot spend from a view-only wallet');
       }
@@ -334,8 +337,7 @@ class Worker {
       FuncName.freezeOutput => _freezeOutput(args),
       FuncName.thawOutput => _thawOutput(args),
       FuncName.createTransaction => _createTransaction(args),
-      FuncName.createTransactionMultiDest => _createTransactionMultiDest(args),
-      FuncName.commitTx => _commitTx(args),
+      FuncName.finishTx => _finishTx(args),
       FuncName.signMessage => _signMessage(args),
       FuncName.verifyMessage => _verifyMessage(args),
       FuncName.validateAddress => _validateAddress(args),
@@ -972,80 +974,106 @@ void _thawOutput(Map<String, dynamic> args) {
   );
 }
 
-Map<String, dynamic> _createTransaction(Map<String, dynamic> args) {
-  final walletPointer = Pointer<Void>.fromAddress(args["wp"] as int);
+// Every worker isolate owns exactly one wallet. Keep its live native drafts
+// here until commit, cancellation, or close, including a close during prepare.
+final _drafts = <int, int>{};
 
-  final recipientAddress = args["addr"] as String;
-  final amount = args["amt"] as int;
-  final subaddressAccount = args["acc"] as int;
-  final pendingTransactionPriority = args["prio"] as int;
-  final paymentId = args["pid"] as String;
-  final sweep = args["sweep"] as bool;
-  final inputs = args["kis"] as List<String>;
+PendingTransaction _createTransaction(Map<String, dynamic> args) {
+  final wallet = Pointer<Void>.fromAddress(args['wp'] as int);
+  final outputs = args['outputs'] as List<Recipient>;
+  final account = args['acc'] as int;
+  final priority = args['prio'] as int;
+  final paymentId = args['pid'] as String;
+  final sweep = args['sweep'] as bool;
+  final selected = args['inputs'] as List<Output>?;
+  final amount = outputs.fold<BigInt>(BigInt.zero, (sum, e) => sum + e.amount);
+  final inputs = selected != null || sweep
+      ? selectInputs(
+          accountIndex: account,
+          selected: selected,
+          live: _getOutputs({
+            'wp': wallet.address,
+            'refresh': true,
+            'includeSpent': false,
+          }).map(Output.fromRawMap).toList(growable: false),
+          sendAmount: amount,
+          sweep: sweep,
+        )
+      : const <String>[];
 
-  final pendingTxPointer = xmr_ffi.createTransaction(
-    walletPointer,
-    address: recipientAddress,
-    paymentId: paymentId,
-    amount: sweep ? 0 : amount,
-    pendingTransactionPriority: pendingTransactionPriority,
-    subaddressAccount: subaddressAccount,
-    preferredInputs: inputs,
-  );
+  final ptr = outputs.length == 1
+      ? xmr_ffi.createTransaction(
+          wallet,
+          address: outputs.single.address,
+          paymentId: paymentId,
+          amount: sweep ? 0 : amount.toInt(),
+          pendingTransactionPriority: priority,
+          subaddressAccount: account,
+          preferredInputs: inputs,
+        )
+      : xmr_ffi.createTransactionMultiDest(
+          wallet,
+          addresses: outputs.map((o) => o.address).toList(),
+          paymentId: paymentId,
+          amounts: outputs.map((o) => o.amount.toInt()).toList(),
+          pendingTransactionPriority: priority,
+          subaddressAccount: account,
+          preferredInputs: inputs,
+          isSweepAll: false,
+        );
 
-  xmr_ffi.checkPendingTransactionStatus(pendingTxPointer);
-
-  return {
-    "amount": xmr_ffi.getPendingTransactionAmount(pendingTxPointer),
-    "fee": xmr_ffi.getPendingTransactionFee(pendingTxPointer),
-    "txids": xmr_ffi.getPendingTransactionTxids(pendingTxPointer),
-    "hexes": xmr_ffi.getPendingTransactionHexes(pendingTxPointer),
-    "pointerAddress": pendingTxPointer.address,
-  };
+  if (ptr == nullptr) throw StateError('Payment preparation failed');
+  try {
+    xmr_ffi.checkPendingTransactionStatus(ptr);
+    final count = xmr_ffi.pendingCount(ptr);
+    verifyPendingAccounts(account, count, xmr_ffi.pendingAccounts(ptr));
+    final tx = PendingTransaction(
+      accountIndex: account,
+      amount: BigInt.from(xmr_ffi.getPendingTransactionAmount(ptr)),
+      fee: BigInt.from(xmr_ffi.getPendingTransactionFee(ptr)),
+      txids: List.unmodifiable(xmr_ffi.getPendingTransactionTxids(ptr)),
+      hexes: List.unmodifiable(xmr_ffi.getPendingTransactionHexes(ptr)),
+      pointerAddress: ptr.address,
+    );
+    if (tx.txids.length != count || tx.hexes.length != count) {
+      throw StateError('Missing part of split payment');
+    }
+    if (!sweep && tx.amount != amount) {
+      throw StateError('Prepared payment differs from requested amount');
+    }
+    if (sweep && amount != BigInt.zero && tx.amount + tx.fee != amount) {
+      throw StateError('Prepared sweep differs from requested amount');
+    }
+    _drafts[ptr.address] = account;
+    return tx;
+  } catch (_) {
+    xmr_ffi.disposeTransaction(wallet, ptr);
+    rethrow;
+  }
 }
 
-Map<String, dynamic> _createTransactionMultiDest(Map<String, dynamic> args) {
-  final walletPointer = Pointer<Void>.fromAddress(args["wp"] as int);
-
-  final recipientAddresses = args["addrs"] as List<String>;
-  final amounts = args["amts"] as List<int>;
-  final subaddressAccount = args["acc"] as int;
-  final pendingTransactionPriority = args["prio"] as int;
-  final paymentId = args["pid"] as String;
-  final sweep = args["sweep"] as bool;
-  final inputs = args["kis"] as List<String>;
-
-  final pendingTxPointer = xmr_ffi.createTransactionMultiDest(
-    walletPointer,
-    addresses: recipientAddresses,
-    paymentId: paymentId,
-    amounts: amounts,
-    pendingTransactionPriority: pendingTransactionPriority,
-    subaddressAccount: subaddressAccount,
-    preferredInputs: inputs,
-    isSweepAll: sweep,
-  );
-
-  xmr_ffi.checkPendingTransactionStatus(pendingTxPointer);
-
-  return {
-    "amount": xmr_ffi.getPendingTransactionAmount(pendingTxPointer),
-    "fee": xmr_ffi.getPendingTransactionFee(pendingTxPointer),
-    "txids": xmr_ffi.getPendingTransactionTxids(pendingTxPointer),
-    "hexes": xmr_ffi.getPendingTransactionHexes(pendingTxPointer),
-    "pointerAddress": pendingTxPointer.address,
-  };
-}
-
-bool _commitTx(Map<String, dynamic> args) {
-  final pendingTxPointer = Pointer<Void>.fromAddress(args["ptr"] as int);
-  final result = xmr_ffi.commitPendingTransaction(
-    pendingTxPointer,
-  );
-
-  xmr_ffi.checkPendingTransactionStatus(pendingTxPointer);
-
-  return result;
+bool _finishTx(Map<String, dynamic> args) {
+  final wallet = Pointer<Void>.fromAddress(args['wp'] as int);
+  final ptr = Pointer<Void>.fromAddress(args['ptr'] as int);
+  final source = _drafts.remove(ptr.address);
+  if (source == null) throw StateError('Draft is no longer available');
+  try {
+    if (!(args['broadcast'] as bool)) return false;
+    if (source != args['acc'] || source >= xmr_ffi.accountCount(wallet)) {
+      throw StateError('Draft source account is no longer available');
+    }
+    verifyPendingAccounts(
+      source,
+      xmr_ffi.pendingCount(ptr),
+      xmr_ffi.pendingAccounts(ptr),
+    );
+    final result = xmr_ffi.commitPendingTransaction(ptr);
+    xmr_ffi.checkPendingTransactionStatus(ptr);
+    if (!result) throw StateError('Transaction broadcast failed');
+    return true;
+  } finally {
+    xmr_ffi.disposeTransaction(wallet, ptr);
+  }
 }
 
 String _signMessage(Map<String, dynamic> args) {
@@ -1108,6 +1136,13 @@ void _close(Map<String, dynamic> args) {
   final walletPointer = Pointer<Void>.fromAddress(args["wp"] as int);
   final save = args["save"] as bool;
 
+  for (final address in _drafts.keys) {
+    xmr_ffi.disposeTransaction(
+      walletPointer,
+      Pointer<Void>.fromAddress(address),
+    );
+  }
+  _drafts.clear();
   if (!xmr_wm_ffi.closeWallet(wmPointer, walletPointer, save)) {
     throw StateError("Could not close wallet");
   }

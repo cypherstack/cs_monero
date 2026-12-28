@@ -133,6 +133,70 @@ void main() {
         await expectLater(() => wallet.getAccounts(), throwsStateError);
       });
 
+      test('rejects implicit sweeps, unowned inputs and foreign drafts',
+          () async {
+        final address = (await wallet.getAddress()).value;
+        final destination = Recipient(address: address, amount: BigInt.one);
+        await expectLater(
+          wallet.createTx(
+            output: Recipient(address: address, amount: BigInt.zero),
+            priority: TransactionPriority.normal,
+            accountIndex: 0,
+          ),
+          throwsArgumentError,
+        );
+        await expectLater(
+          wallet.createTx(
+            output: destination,
+            priority: TransactionPriority.normal,
+            accountIndex: 1,
+          ),
+          throwsRangeError,
+        );
+        await expectLater(
+          wallet.createTxMultiDest(
+            outputs: [destination, destination],
+            priority: TransactionPriority.normal,
+            accountIndex: 0,
+            preferredInputs: [],
+          ),
+          throwsStateError,
+        );
+        await expectLater(
+          wallet.createTx(
+            output: destination,
+            priority: TransactionPriority.normal,
+            accountIndex: 0,
+            sweep: true,
+          ),
+          throwsStateError,
+        );
+
+        final foreign = PendingTransaction(
+          amount: BigInt.one,
+          fee: BigInt.one,
+          accountIndex: 0,
+          txids: ['synthetic'],
+          hexes: ['synthetic'],
+          pointerAddress: 1,
+        );
+        await expectLater(wallet.commitTx(foreign), throwsStateError);
+        await expectLater(wallet.discardTx(foreign), throwsStateError);
+
+        // Exercise disposal on failed native construction when supported.
+        for (var i = 0; i < 3; i++) {
+          await expectLater(
+            wallet.createTx(
+              output: Recipient(address: 'invalid', amount: BigInt.one),
+              priority: TransactionPriority.normal,
+              accountIndex: 0,
+            ),
+            throwsException,
+          );
+        }
+        expect((await wallet.getAccounts()).single.balance, BigInt.zero);
+      });
+
       test('a view-only wallet can register receive addresses but cannot send',
           () async {
         final primary = await wallet.getAddress();
