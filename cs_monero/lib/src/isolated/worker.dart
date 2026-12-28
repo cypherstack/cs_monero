@@ -7,6 +7,8 @@ import 'package:uuid/uuid.dart';
 import '../ffi_bindings/monero_wallet_bindings.dart' as xmr_ffi;
 import '../ffi_bindings/monero_wallet_manager_bindings.dart' as xmr_wm_ffi;
 import '../logging.dart';
+import '../models/account.dart';
+import '../models/address.dart';
 
 enum FuncName {
   createPolySeedWallet,
@@ -32,6 +34,10 @@ enum FuncName {
   getPublicSpendKey,
   getPublicViewKey,
   getAddress,
+  getAccounts,
+  createAccount,
+  createSubaddress,
+  setSubaddressLabel,
   getDaemonBlockChainHeight,
   getWalletRefreshFromBlockHeight,
   setWalletRefreshFromBlockHeight,
@@ -198,7 +204,7 @@ class Worker {
       pollingTimer = null;
     }
 
-    commandPort.listen((message) async {
+    commandPort.listen((message) {
       if (message is (SendPort, SendPort)) {
         (resultPort, eventPort) = message;
         return;
@@ -221,6 +227,12 @@ class Worker {
               result = true;
               break;
 
+            case FuncName.close:
+              stopPolling();
+              _stopSyncing(message.args);
+              result = _executeTask(message);
+              commandPort.close();
+              break;
             default:
               result = _executeTask(message);
           }
@@ -241,6 +253,21 @@ class Worker {
 
   static dynamic _executeTask(Task task) {
     final args = task.args;
+    if (args['acc'] case final int account) {
+      final wallet = Pointer<Void>.fromAddress(args['wp'] as int);
+      RangeError.checkValueInInterval(
+        account,
+        0,
+        xmr_ffi.accountCount(wallet) - 1,
+        'accountIndex',
+      );
+    }
+    if (task.func == FuncName.createTransaction ||
+        task.func == FuncName.createTransactionMultiDest) {
+      if (_isViewOnly(args)) {
+        throw StateError('Cannot spend from a view-only wallet');
+      }
+    }
     return switch (task.func) {
       FuncName.createPolySeedWallet => _createPolySeedWallet(args),
       FuncName.createWallet => _createWallet(args),
@@ -266,6 +293,10 @@ class Worker {
       FuncName.getPublicSpendKey => _getPublicSpendKey(args),
       FuncName.getPublicViewKey => _getPublicViewKey(args),
       FuncName.getAddress => _getAddress(args),
+      FuncName.getAccounts => _getAccounts(args),
+      FuncName.createAccount => _createAccount(args),
+      FuncName.createSubaddress => _createSubaddress(args),
+      FuncName.setSubaddressLabel => _setSubaddressLabel(args),
       FuncName.getDaemonBlockChainHeight => _getDaemonBlockChainHeight(args),
       FuncName.getWalletRefreshFromBlockHeight =>
         _getWalletRefreshFromBlockHeight(args),
@@ -600,15 +631,88 @@ String _getPublicViewKey(Map<String, dynamic> args) {
   return xmr_ffi.getWalletPublicViewKey(walletPointer);
 }
 
-String _getAddress(Map<String, dynamic> args) {
-  final walletPointer = Pointer<Void>.fromAddress(args["wp"] as int);
-  final addressIndex = args["idx"] as int;
-  final accountIndex = args["acc"] as int;
-  return xmr_ffi.getWalletAddress(
-    walletPointer,
-    accountIndex: accountIndex,
-    addressIndex: addressIndex,
+Address _getAddress(Map<String, dynamic> args) {
+  final wallet = Pointer<Void>.fromAddress(args['wp'] as int);
+  final index = RangeError.checkValueInInterval(
+    args['idx'] as int,
+    0,
+    0xffffffff,
+    'addressIndex',
   );
+  final account = args['acc'] as int;
+  // Legacy callers may derive an unregistered minor. Never read its label.
+  return Address(
+    value: xmr_ffi.getWalletAddress(
+      wallet,
+      accountIndex: account,
+      addressIndex: index,
+    ),
+    account: account,
+    index: index,
+    label: index < xmr_ffi.addressCount(wallet, account)
+        ? xmr_ffi.addressLabel(wallet, account, index)
+        : '',
+  );
+}
+
+Account _readAccount(Pointer<Void> wallet, int index) => Account(
+      index: index,
+      label: xmr_ffi.addressLabel(wallet, index, 0),
+      primaryAddress: xmr_ffi.getWalletAddress(wallet, accountIndex: index),
+      addressCount: xmr_ffi.addressCount(wallet, index),
+      balance:
+          BigInt.from(xmr_ffi.getWalletBalance(wallet, accountIndex: index)),
+      unlockedBalance: BigInt.from(
+        xmr_ffi.getWalletUnlockedBalance(wallet, accountIndex: index),
+      ),
+    );
+
+List<Account> _getAccounts(Map<String, dynamic> args) {
+  final wallet = Pointer<Void>.fromAddress(args['wp'] as int);
+  return List.generate(
+    xmr_ffi.accountCount(wallet),
+    (index) => _readAccount(wallet, index),
+    growable: false,
+  );
+}
+
+Account _createAccount(Map<String, dynamic> args) {
+  final wallet = Pointer<Void>.fromAddress(args['wp'] as int);
+  final index = xmr_ffi.accountCount(wallet);
+  xmr_ffi.addAccount(wallet, args['label'] as String);
+  xmr_ffi.checkWalletStatus(wallet);
+  if (xmr_ffi.accountCount(wallet) != index + 1) {
+    throw StateError('Unexpected account count after registration');
+  }
+  _save(args);
+  return _readAccount(wallet, index);
+}
+
+Address _createSubaddress(Map<String, dynamic> args) {
+  final wallet = Pointer<Void>.fromAddress(args['wp'] as int);
+  final account = args['acc'] as int;
+  final index = xmr_ffi.addressCount(wallet, account);
+  xmr_ffi.addSubaddress(wallet, account, args['label'] as String);
+  xmr_ffi.checkWalletStatus(wallet);
+  if (xmr_ffi.addressCount(wallet, account) != index + 1) {
+    throw StateError('Unexpected address count after registration');
+  }
+  _save(args);
+  return _getAddress({...args, 'idx': index});
+}
+
+void _setSubaddressLabel(Map<String, dynamic> args) {
+  final wallet = Pointer<Void>.fromAddress(args['wp'] as int);
+  final account = args['acc'] as int;
+  final index = RangeError.checkValueInInterval(
+    args['idx'] as int,
+    0,
+    xmr_ffi.addressCount(wallet, account) - 1,
+    'addressIndex',
+  );
+  xmr_ffi.setAddressLabel(wallet, account, index, args['label'] as String);
+  xmr_ffi.checkWalletStatus(wallet);
+  _save(args);
 }
 
 int _getDaemonBlockChainHeight(Map<String, dynamic> args) {
@@ -1046,9 +1150,11 @@ bool _changePassword(Map<String, dynamic> args) {
   return xmr_ffi.setWalletPassword(walletPointer, password: newPassword);
 }
 
-bool _save(Map<String, dynamic> args) {
+void _save(Map<String, dynamic> args) {
   final walletPointer = Pointer<Void>.fromAddress(args["wp"] as int);
-  return xmr_ffi.storeWallet(walletPointer, path: "");
+  if (!xmr_ffi.storeWallet(walletPointer, path: "")) {
+    throw StateError("Could not save wallet");
+  }
 }
 
 void _close(Map<String, dynamic> args) {
@@ -1056,9 +1162,7 @@ void _close(Map<String, dynamic> args) {
   final walletPointer = Pointer<Void>.fromAddress(args["wp"] as int);
   final save = args["save"] as bool;
 
-  if (save) {
-    xmr_ffi.storeWallet(walletPointer, path: "");
+  if (!xmr_wm_ffi.closeWallet(wmPointer, walletPointer, save)) {
+    throw StateError("Could not close wallet");
   }
-
-  xmr_wm_ffi.closeWallet(wmPointer, walletPointer, save);
 }

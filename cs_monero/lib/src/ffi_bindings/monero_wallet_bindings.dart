@@ -728,3 +728,50 @@ int amountFromString(String amount) {
     calloc.free(amountPointer);
   }
 }
+
+int accountCount(Pointer<Void> wallet) =>
+    bindings.MONERO_Wallet_numSubaddressAccounts(wallet);
+
+int addressCount(Pointer<Void> wallet, int account) =>
+    bindings.MONERO_Wallet_numSubaddresses(wallet, account);
+
+String addressLabel(Pointer<Void> wallet, int account, int index) =>
+    convertAndFree(
+      bindings.MONERO_Wallet_getSubaddressLabel(wallet, account, index)
+          .cast<Utf8>(),
+    );
+
+void _withLabel(String label, void Function(Pointer<Char>) action) {
+  if (label.contains('\x00')) {
+    throw ArgumentError('Labels cannot contain null bytes');
+  }
+  final data = label.toNativeUtf8();
+  try {
+    action(data.cast<Char>());
+  } finally {
+    calloc.free(data);
+  }
+}
+
+void addAccount(Pointer<Void> wallet, String label) => _withLabel(
+      label,
+      (p) => bindings.MONERO_Wallet_addSubaddressAccount(wallet, p),
+    );
+
+void addSubaddress(Pointer<Void> wallet, int account, String label) =>
+    _withLabel(
+      label,
+      (p) => bindings.MONERO_Wallet_addSubaddress(wallet, account, p),
+    );
+
+void setAddressLabel(
+  Pointer<Void> wallet,
+  int account,
+  int index,
+  String label,
+) =>
+    _withLabel(
+      label,
+      (p) =>
+          bindings.MONERO_Wallet_setSubaddressLabel(wallet, account, index, p),
+    );

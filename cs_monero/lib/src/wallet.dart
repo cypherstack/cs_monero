@@ -285,12 +285,23 @@ abstract class Wallet {
   /// Returns the wallet's unlocked balance in atomic units.
   Future<BigInt> getUnlockedBalance({int accountIndex = 0});
 
-  // Disable for now
-  // List<Account> getAccounts({bool includeSubaddresses = false});
-  // Account getAccount(int accountIdx, {bool includeSubaddresses = false});
-  // void createAccount({String? label});
-  // void setAccountLabel(int accountIdx, String label);
-  // void setSubaddressLabel(int accountIdx, int addressIdx, String label);
+  /// All registered accounts, including empty and discovered accounts.
+  Future<List<Account>> getAccounts();
+
+  /// Register an account and persist it before returning.
+  Future<Account> createAccount({String label = ''});
+
+  /// Edit the label of the primary address of an account.
+  Future<void> setAccountLabel(int accountIndex, String label);
+
+  /// Register and persist the next address in the requested account.
+  Future<Address> createSubaddress(int accountIndex, {String label = ''});
+
+  Future<void> setSubaddressLabel(
+    int accountIndex,
+    int addressIndex,
+    String label,
+  );
 
   Future<String> getTxKey(String txid);
 
