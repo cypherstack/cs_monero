@@ -44,6 +44,17 @@ proceeding.  To build the libraries yourself:
   https://docs.flutter.dev/get-started/install/linux/desktop
 - Windows: Due to path handling in a makefile in monero_c, the WSL `PATH` cannot contain spaces or brackets.  To work around this, run `melos prepareMoneroC` and then `export PATH=$(echo "$PATH" | tr ':' '\n' | grep -v '[ ()]' | paste -sd:)` before running `melos build:windows`.
 
+### Offline native checks on Linux
+
+After `melos build:linux`, run the following from the repository root.
+The tests use an isolated clone of the prepared wrapper and empty disposable
+wallets on all three networks. They require no daemon or funds.
+
+```sh
+cd cs_monero
+LD_LIBRARY_PATH="$PWD/../built_outputs/linux${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" dart test native_test
+```
+
 ## TODO
 - Tests? (at least what is possible)
 - Accounts API?
