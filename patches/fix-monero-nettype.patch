@@ -10,7 +10,7 @@ index 5239e74..125ccd2 100644
 +    return Monero::Wallet::addressValid(std::string(str), static_cast<Monero::NetworkType>(nettype));
      DEBUG_END()
  }
- 
+
  bool MONERO_Wallet_keyValid(const char* secret_key_string, const char* address_string, bool isViewKey, int nettype) {
      DEBUG_START()
      std::string error;
