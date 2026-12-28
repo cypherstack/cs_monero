@@ -29,13 +29,32 @@ typedef HistoryState = (
   bool failed
 );
 
+typedef OutputState = (
+  String hash,
+  int index,
+  int account,
+  int minor,
+  int spentHeight,
+  bool spent,
+  bool unlocked,
+  bool frozen
+);
+
 /// Compare the contents of each account even when wallet totals are unchanged.
 class AccountPoll {
   List<AccountState>? _accounts;
   List<HistoryState>? _history;
+  List<OutputState>? _outputs;
 
-  bool changed(List<AccountState> accounts, List<HistoryState> history) {
-    final changed = !_same(accounts, _accounts) || !_same(history, _history);
+  bool changed(
+    List<AccountState> accounts,
+    List<HistoryState> history,
+    List<OutputState> outputs,
+  ) {
+    final changed = !_same(accounts, _accounts) ||
+        !_same(history, _history) ||
+        !_same(outputs, _outputs);
+    _outputs = outputs;
     _accounts = accounts;
     _history = history;
     return changed;

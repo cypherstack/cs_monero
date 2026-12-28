@@ -146,6 +146,8 @@ class Worker {
     late SendPort eventPort;
 
     Timer? pollingTimer;
+    var syncing = false;
+    var refreshMayBeRunning = false;
     int? lastDaemonHeight;
     int? lastSyncHeight;
 
@@ -179,8 +181,23 @@ class Worker {
               xmr_ffi.isFailed(row),
             ),
           );
-          if (poll.changed(accounts, history)) {
-            xmr_ffi.refreshCoins(xmr_ffi.getCoinsPointer(walletPointer));
+          final coins = xmr_ffi.getCoinsPointer(walletPointer);
+          xmr_ffi.refreshCoins(coins);
+          final outputs = List.generate(xmr_ffi.getCoinsCount(coins), (index) {
+            final row = xmr_ffi.getCoinInfoPointer(coins, index);
+            if (row == nullptr) throw StateError('Missing output row');
+            return (
+              xmr_ffi.getHashForCoinsInfo(row),
+              xmr_ffi.getInternalOutputIndexForCoinsInfo(row),
+              xmr_ffi.coinAccount(row),
+              xmr_ffi.coinAddressIndex(row),
+              xmr_ffi.getSpentHeightForCoinsInfo(row),
+              xmr_ffi.isSpentCoinsInfo(row),
+              xmr_ffi.isUnlockedCoinsInfo(row),
+              xmr_ffi.isFrozenCoinsInfo(row),
+            );
+          });
+          if (poll.changed(accounts, history, outputs)) {
             eventPort.send({
               "type": "onBalancesChanged",
               "full": accounts.fold<int>(0, (sum, a) => sum + a.$2),
@@ -246,6 +263,52 @@ class Worker {
               result = true;
               break;
 
+            case FuncName.startSyncing:
+              result = _executeTask(message);
+              syncing = refreshMayBeRunning = true;
+              break;
+            case FuncName.stopSyncing:
+              result = _executeTask(message);
+              syncing = false;
+              break;
+            case FuncName.initWallet:
+            case FuncName.createAccount:
+            case FuncName.createSubaddress:
+            case FuncName.setSubaddressLabel:
+            case FuncName.createTransaction:
+            case FuncName.finishTx when message.args['broadcast'] == true:
+            case FuncName.freezeOutput:
+            case FuncName.thawOutput:
+              final wallet =
+                  Pointer<Void>.fromAddress(message.args['wp'] as int);
+              final transaction = message.func == FuncName.createTransaction ||
+                  (message.func == FuncName.finishTx &&
+                      message.args['broadcast'] == true);
+              try {
+                if (refreshMayBeRunning) {
+                  // pauseRefresh alone does not join an active scan. In the
+                  // pinned wallet2 build store() obtains both refresh locks
+                  // and leaves the native refresh thread paused.
+                  xmr_ffi.pauseWalletRefresh(wallet);
+                  _save(message.args);
+                  refreshMayBeRunning = false;
+                }
+                result = _executeTask(message);
+                if (message.func == FuncName.initWallet) {
+                  lastDaemonHeight = lastSyncHeight = null;
+                }
+              } finally {
+                if (syncing) {
+                  xmr_ffi.startWalletRefresh(wallet);
+                  refreshMayBeRunning = true;
+                } else if (transaction) {
+                  // wallet2 restarts refresh after create/commit, even for
+                  // callers that had stopped it before preparing a payment.
+                  xmr_ffi.pauseWalletRefresh(wallet);
+                  refreshMayBeRunning = true;
+                }
+              }
+              break;
             case FuncName.close:
               stopPolling();
               _stopSyncing(message.args);
@@ -334,8 +397,8 @@ class Worker {
       FuncName.getOutputs => _getOutputs(args),
       FuncName.exportKeyImages => _exportKeyImages(args),
       FuncName.importKeyImages => _importKeyImages(args),
-      FuncName.freezeOutput => _freezeOutput(args),
-      FuncName.thawOutput => _thawOutput(args),
+      FuncName.freezeOutput => _setFrozen(args, true),
+      FuncName.thawOutput => _setFrozen(args, false),
       FuncName.createTransaction => _createTransaction(args),
       FuncName.finishTx => _finishTx(args),
       FuncName.signMessage => _signMessage(args),
@@ -924,54 +987,34 @@ bool _importKeyImages(Map<String, dynamic> args) {
   return xmr_ffi.importWalletKeyImages(walletPointer, filename);
 }
 
-void _freezeOutput(Map<String, dynamic> args) {
-  final keyImage = args["ki"] as String;
-  if (keyImage.isEmpty) {
-    throw Exception("Attempted freeze of empty keyImage");
+void _setFrozen(Map<String, dynamic> args, bool frozen) {
+  final image = args['ki'] as String;
+  if (image.isEmpty) throw ArgumentError('Empty key image');
+  final wallet = Pointer<Void>.fromAddress(args['wp'] as int);
+  final coins = xmr_ffi.getCoinsPointer(wallet);
+  // An old coin ordinal can point at another output after a reorg. Resolve
+  // the key image again while refresh is paused, then verify the result.
+  xmr_ffi.refreshCoins(coins);
+  final count = xmr_ffi.getCoinsCount(coins);
+  int? index;
+  for (var i = 0; i < count; i++) {
+    final info = xmr_ffi.getCoinInfoPointer(coins, i);
+    if (image != xmr_ffi.getKeyImageForCoinsInfo(info)) continue;
+    if (index != null) throw StateError('Ambiguous key image');
+    index = i;
   }
-  final walletPointer = Pointer<Void>.fromAddress(args["wp"] as int);
-  final coinsPointer = xmr_ffi.getCoinsPointer(walletPointer);
-
-  final count = xmr_ffi.getAllCoinsSize(coinsPointer);
-
-  for (int i = 0; i < count; i++) {
-    if (keyImage ==
-        xmr_ffi.getKeyImageForCoinsInfo(
-          xmr_ffi.getCoinInfoPointer(coinsPointer, i),
-        )) {
-      xmr_ffi.freezeCoin(coinsPointer, index: i);
-      return;
-    }
+  if (index == null) throw StateError('No matching output');
+  if (frozen) {
+    xmr_ffi.freezeCoin(coins, index: index);
+  } else {
+    xmr_ffi.thawCoin(coins, index: index);
   }
-
-  throw Exception(
-    "No matching keyImage found",
-  );
-}
-
-void _thawOutput(Map<String, dynamic> args) {
-  final keyImage = args["ki"] as String;
-  if (keyImage.isEmpty) {
-    throw Exception("Attempted thaw of empty keyImage");
+  final updated = xmr_ffi.getCoinInfoPointer(coins, index);
+  if (updated == nullptr ||
+      xmr_ffi.getKeyImageForCoinsInfo(updated) != image ||
+      xmr_ffi.isFrozenCoinsInfo(updated) != frozen) {
+    throw StateError('Could not update output freeze state');
   }
-  final walletPointer = Pointer<Void>.fromAddress(args["wp"] as int);
-  final coinsPointer = xmr_ffi.getCoinsPointer(walletPointer);
-
-  final count = xmr_ffi.getAllCoinsSize(coinsPointer);
-
-  for (int i = 0; i < count; i++) {
-    if (keyImage ==
-        xmr_ffi.getKeyImageForCoinsInfo(
-          xmr_ffi.getCoinInfoPointer(coinsPointer, i),
-        )) {
-      xmr_ffi.thawCoin(coinsPointer, index: i);
-      return;
-    }
-  }
-
-  throw Exception(
-    "No matching keyImage found",
-  );
 }
 
 // Every worker isolate owns exactly one wallet. Keep its live native drafts

@@ -377,10 +377,6 @@ int getCoinsCount(Pointer<Void> coinsPointer) {
   return bindings.MONERO_Coins_count(coinsPointer);
 }
 
-int getAllCoinsSize(Pointer<Void> coinsPointer) {
-  return bindings.MONERO_Coins_getAll_size(coinsPointer);
-}
-
 Pointer<Void> getCoinInfoPointer(Pointer<Void> coinsPointer, int index) {
   return bindings.MONERO_Coins_coin(coinsPointer, index);
 }

@@ -27,10 +27,15 @@ class MoneroWallet extends Wallet {
   }
 
   StreamSubscription<dynamic>? _subscription;
+  int _listenerGeneration = 0;
 
   @override
   Future<void> startListeners() async {
-    await stopListeners();
+    if (_subscription != null) return;
+    if (pollingInterval.inSeconds < 1) {
+      throw ArgumentError('Polling interval must be at least one second');
+    }
+    final generation = ++_listenerGeneration;
 
     await _worker.runTask<bool>(
       Task(
@@ -42,8 +47,9 @@ class MoneroWallet extends Wallet {
       ),
     );
 
-    if (isClosed() || isClosing) return;
+    if (isClosed() || isClosing || generation != _listenerGeneration) return;
     _subscription = _worker.eventStream.listen((data) {
+      if (generation != _listenerGeneration) return;
       if (data is Map) {
         final type = data["type"] as String;
 
@@ -92,17 +98,13 @@ class MoneroWallet extends Wallet {
 
   @override
   Future<void> stopListeners() async {
-    await _subscription?.cancel();
+    if (isClosed() || isClosing) return;
+    _listenerGeneration++;
+    final subscription = _subscription;
     _subscription = null;
-    await _worker.runTask<bool>(
-      Task(
-        func: FuncName.stopPolling,
-        args: {
-          "wallet": _getWalletPointer(),
-          "seconds": pollingInterval.inSeconds,
-        },
-      ),
-    );
+    final stopped = _worker.runTask<bool>(Task(func: FuncName.stopPolling));
+    await subscription?.cancel();
+    await stopped;
   }
 
   // ===========================================================================
@@ -1255,9 +1257,11 @@ class MoneroWallet extends Wallet {
   Future<void> _close(bool save) async {
     final pointer = _getWalletPointer();
     stopAutoSaving();
+    _listenerGeneration++;
     try {
       await _subscription?.cancel();
       _subscription = null;
+      _pending.clear();
       await _worker.runTask<void>(
         Task(
           func: FuncName.close,
@@ -1268,7 +1272,6 @@ class MoneroWallet extends Wallet {
           },
         ),
       );
-      _pending.clear();
       _walletPointer = null;
       _worker.dispose();
     } catch (_) {

@@ -28,7 +28,8 @@ class WalletListener {
     int height,
   )? onNewBlock;
 
-  /// Called when the wallet balance or unlocked balance updates.
+  /// Called when any account balance, registered count or transaction state
+  /// changes. The wallet-wide totals may be unchanged after an internal move.
   ///
   /// Parameters:
   /// - [newBalance]: The updated total wallet balance in atomic units.

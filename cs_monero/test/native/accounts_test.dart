@@ -77,23 +77,29 @@ void main() {
       test('poll discovers a new empty account with unchanged totals',
           () async {
         final events = StreamController<(BigInt, BigInt)>();
+        var notifications = 0;
         final listener = WalletListener(
           onBalancesChanged: ({
             required newBalance,
             required newUnlockedBalance,
-          }) =>
-              events.add((newBalance, newUnlockedBalance)),
+          }) {
+            notifications++;
+            events.add((newBalance, newUnlockedBalance));
+          },
           onError: (error, stack) => events.addError(error!, stack),
         );
         final values = StreamIterator(events.stream);
         wallet.pollingInterval = const Duration(seconds: 1);
         wallet.addListener(listener);
         try {
-          await wallet.startListeners();
+          await Future.wait([wallet.startListeners(), wallet.startListeners()]);
           expect(await values.moveNext(), isTrue);
           expect(values.current, (BigInt.zero, BigInt.zero));
+          await Future<void>.delayed(Duration.zero);
+          expect(notifications, 1);
           await wallet.createAccount();
           expect(await values.moveNext(), isTrue);
+          expect(notifications, 2);
           expect(values.current, (BigInt.zero, BigInt.zero));
           await wallet.stopListeners();
         } finally {
@@ -130,6 +136,7 @@ void main() {
         final closing = wallet.close();
         expect((await snapshot).length, 1);
         await closing;
+        await wallet.stopListeners();
         await expectLater(() => wallet.getAccounts(), throwsStateError);
       });
 
@@ -172,6 +179,8 @@ void main() {
           throwsStateError,
         );
 
+        await expectLater(wallet.freezeOutput('missing'), throwsStateError);
+        await expectLater(wallet.thawOutput('missing'), throwsStateError);
         final foreign = PendingTransaction(
           amount: BigInt.one,
           fee: BigInt.one,
@@ -195,6 +204,26 @@ void main() {
           );
         }
         expect((await wallet.getAccounts()).single.balance, BigInt.zero);
+      });
+
+      test('serializes account mutations with refresh, reconnect and close',
+          () async {
+        Future<bool> reconnect() => wallet.connect(
+              daemonAddress: '127.0.0.1:1',
+              trusted: false,
+            );
+        await reconnect();
+        await wallet.startSyncing();
+        final account = wallet.createAccount(label: 'local');
+        final connecting = reconnect();
+        final address = wallet.createSubaddress(1);
+        final snapshot = wallet.getAccounts();
+        expect((await account).index, 1);
+        await connecting;
+        expect((await address).account, 1);
+        expect((await snapshot)[1].addressCount, 2);
+        await Future.wait([wallet.close(save: true), wallet.close()]);
+        expect(wallet.isClosed(), isTrue);
       });
 
       test('a view-only wallet can register receive addresses but cannot send',

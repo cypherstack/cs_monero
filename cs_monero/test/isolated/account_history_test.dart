@@ -72,7 +72,7 @@ void main() {
       String id = 'a',
       int height = 90,
     ]) =>
-        poll.changed(balances, [(id, 1, 1, false, height, false, false)]);
+        poll.changed(balances, [(id, 1, 1, false, height, false, false)], []);
     expect(changed([(1, 0, 0), (2, 70, 50)]), isTrue);
     expect(changed([(1, 0, 0), (2, 70, 50)]), isFalse);
     expect(changed([(1, 0, 0), (2, 70, 50), (1, 0, 0)]), isTrue);
@@ -86,5 +86,20 @@ void main() {
       changed([(1, 0, 0), (2, 40, 40), (1, 30, 30)], 'replacement', 87),
       isTrue,
     );
+  });
+  test('output transitions trigger refresh independently of totals and rows',
+      () {
+    final poll = AccountPoll();
+    bool changed(bool spent, bool unlocked, bool frozen) => poll.changed(
+          [(1, 10, 0)],
+          [],
+          [('hash', 0, 0, 1, spent ? 40 : 0, spent, unlocked, frozen)],
+        );
+    expect(changed(false, false, false), isTrue);
+    expect(changed(false, false, false), isFalse);
+    expect(changed(false, true, false), isTrue);
+    expect(changed(false, true, true), isTrue);
+    expect(changed(true, true, false), isTrue);
+    expect(changed(false, true, false), isTrue);
   });
 }
