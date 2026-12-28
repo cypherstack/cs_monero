@@ -210,21 +210,6 @@ Pointer<Void> getTransactionInfoPointer(
   );
 }
 
-Pointer<Void> getTransactionInfoPointerByTxid(
-  Pointer<Void> txHistoryPointer, {
-  required String txid,
-}) {
-  final txidPointer = txid.toNativeUtf8().cast<Char>();
-  try {
-    return bindings.MONERO_TransactionHistory_transactionById(
-      txHistoryPointer,
-      txidPointer,
-    );
-  } finally {
-    calloc.free(txidPointer);
-  }
-}
-
 // =============================================================================
 // ============== Transactions =================================================
 
@@ -679,8 +664,10 @@ Set<int> getTransactionSubaddressIndexes(Pointer<Void> txInfoPointer) {
     txInfoPointer,
     defaultSeparator,
   ).cast<Utf8>();
+  // monero_c's set overload returns a string literal for an empty set.
+  if (stringPointer.cast<Uint8>().value == 0) return {};
   final indexesString = convertAndFree(stringPointer);
-  final indexes = indexesString.split(", ").map(int.parse);
+  final indexes = indexesString.split(RegExp(r"[,;]\s*")).map(int.parse);
   return indexes.toSet();
 }
 
@@ -774,4 +761,30 @@ void setAddressLabel(
       label,
       (p) =>
           bindings.MONERO_Wallet_setSubaddressLabel(wallet, account, index, p),
+    );
+
+int coinAccount(Pointer<Void> info) =>
+    bindings.MONERO_CoinsInfo_subaddrAccount(info);
+
+int coinAddressIndex(Pointer<Void> info) =>
+    bindings.MONERO_CoinsInfo_subaddrIndex(info);
+
+bool isPoolPending(Pointer<Void> info) =>
+    bindings.MONERO_TransactionInfo_isPending(info);
+
+bool isFailed(Pointer<Void> info) =>
+    bindings.MONERO_TransactionInfo_isFailed(info);
+
+List<Map<String, String>> transactionTransfers(Pointer<Void> info) =>
+    List.generate(
+      bindings.MONERO_TransactionInfo_transfers_count(info),
+      (index) => {
+        'address': convertAndFree(
+          bindings.MONERO_TransactionInfo_transfers_address(info, index)
+              .cast<Utf8>(),
+        ),
+        'amount': bindings.MONERO_TransactionInfo_transfers_amount(info, index)
+            .toString(),
+      },
+      growable: false,
     );

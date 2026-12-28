@@ -23,6 +23,8 @@ class Output {
   /// [coinbase] identifies if the output is from a coinbase transaction.
   Output({
     required this.address,
+    this.accountIndex = -1,
+    this.addressIndex = -1,
     required this.hash,
     required this.keyImage,
     required this.value,
@@ -37,6 +39,11 @@ class Output {
 
   /// The receiving Monero address.
   final String address;
+
+  /// Wallet2 major/minor indexes. A legacy manually constructed output can
+  /// omit them (-1). Spending always checks ownership against the native wallet.
+  final int accountIndex;
+  final int addressIndex;
 
   /// The hash of the transaction in which this output was created.
   final String hash;
@@ -73,6 +80,8 @@ class Output {
   /// updated.
   Output copyWithFrozen(bool isFrozen) => Output(
         address: address,
+        accountIndex: accountIndex,
+        addressIndex: addressIndex,
         hash: hash,
         keyImage: keyImage,
         value: value,
@@ -88,6 +97,8 @@ class Output {
   static Output fromRawMap(Map<String, dynamic> map) {
     return Output(
       address: map["address"] as String,
+      accountIndex: map["accountIndex"] as int? ?? -1,
+      addressIndex: map["addressIndex"] as int? ?? -1,
       hash: map["hash"] as String,
       keyImage: map["keyImage"] as String,
       value: BigInt.from(map["value"] as int),

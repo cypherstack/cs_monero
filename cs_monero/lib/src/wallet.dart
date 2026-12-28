@@ -305,7 +305,7 @@ abstract class Wallet {
 
   Future<String> getTxKey(String txid);
 
-  /// Returns a transaction given it's [txid]/hash
+  /// The first native row of [txid]. Use [getTxs] for all owned rows.
   Future<Transaction> getTx(String txid, {bool refresh = false});
 
   /// Returns transactions matching the given set of txids

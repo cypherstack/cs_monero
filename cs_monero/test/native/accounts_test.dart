@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:cs_monero/cs_monero.dart';
@@ -68,7 +69,38 @@ void main() {
         expect(saved.value == addresses[1].value, isTrue);
         expect(saved.label, 'updated');
         expect(await wallet.getAllTxs(refresh: true), isEmpty);
+        expect(await wallet.getTxs(txids: {"absent"}, refresh: true), isEmpty);
+        await expectLater(wallet.getTx("absent"), throwsStateError);
         expect(await wallet.getOutputs(refresh: true), isEmpty);
+      });
+
+      test('poll discovers a new empty account with unchanged totals',
+          () async {
+        final events = StreamController<(BigInt, BigInt)>();
+        final listener = WalletListener(
+          onBalancesChanged: ({
+            required newBalance,
+            required newUnlockedBalance,
+          }) =>
+              events.add((newBalance, newUnlockedBalance)),
+          onError: (error, stack) => events.addError(error!, stack),
+        );
+        final values = StreamIterator(events.stream);
+        wallet.pollingInterval = const Duration(seconds: 1);
+        wallet.addListener(listener);
+        try {
+          await wallet.startListeners();
+          expect(await values.moveNext(), isTrue);
+          expect(values.current, (BigInt.zero, BigInt.zero));
+          await wallet.createAccount();
+          expect(await values.moveNext(), isTrue);
+          expect(values.current, (BigInt.zero, BigInt.zero));
+          await wallet.stopListeners();
+        } finally {
+          wallet.removeListener(listener);
+          await values.cancel();
+          await events.close();
+        }
       });
 
       test('rejects bad indexes without mutation and handles close in flight',

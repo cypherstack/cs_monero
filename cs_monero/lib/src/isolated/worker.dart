@@ -9,6 +9,7 @@ import '../ffi_bindings/monero_wallet_manager_bindings.dart' as xmr_wm_ffi;
 import '../logging.dart';
 import '../models/account.dart';
 import '../models/address.dart';
+import 'account_history.dart';
 
 enum FuncName {
   createPolySeedWallet,
@@ -144,57 +145,72 @@ class Worker {
     Timer? pollingTimer;
     int? lastDaemonHeight;
     int? lastSyncHeight;
-    int? lastBalanceUnlocked;
-    int? lastBalanceFull;
 
     void startPolling(int wallet, int seconds) {
       pollingTimer?.cancel();
 
       final walletPointer = Pointer<Void>.fromAddress(wallet);
 
-      pollingTimer = Timer.periodic(Duration(seconds: seconds), (_) async {
-        final full = xmr_ffi.getWalletBalance(
-          walletPointer,
-          accountIndex: 0, // TODO
-        );
-        final unlocked = xmr_ffi.getWalletUnlockedBalance(
-          walletPointer,
-          accountIndex: 0, // TODO
-        );
+      final poll = AccountPoll();
+      lastDaemonHeight = lastSyncHeight = null;
+      pollingTimer = Timer.periodic(Duration(seconds: seconds), (_) {
+        try {
+          final accounts = List.generate(
+            xmr_ffi.accountCount(walletPointer),
+            (i) => (
+              xmr_ffi.addressCount(walletPointer, i),
+              xmr_ffi.getWalletBalance(walletPointer, accountIndex: i),
+              xmr_ffi.getWalletUnlockedBalance(walletPointer, accountIndex: i),
+            ),
+          );
+          final history = _historyRows<HistoryState>(
+            walletPointer,
+            refresh: true,
+            decode: (row, hash) => (
+              hash,
+              xmr_ffi.getTransactionInfoAccount(row),
+              xmr_ffi.getTransactionInfoAmount(row),
+              xmr_ffi.getTransactionInfoIsSpend(row),
+              xmr_ffi.getTransactionInfoBlockHeight(row),
+              xmr_ffi.isPoolPending(row),
+              xmr_ffi.isFailed(row),
+            ),
+          );
+          if (poll.changed(accounts, history)) {
+            xmr_ffi.refreshCoins(xmr_ffi.getCoinsPointer(walletPointer));
+            eventPort.send({
+              "type": "onBalancesChanged",
+              "full": accounts.fold<int>(0, (sum, a) => sum + a.$2),
+              "unlocked": accounts.fold<int>(0, (sum, a) => sum + a.$3),
+            });
+          }
 
-        if (unlocked != lastBalanceUnlocked || full != lastBalanceFull) {
-          eventPort.send({
-            "type": "onBalancesChanged",
-            "full": full,
-            "unlocked": unlocked,
-          });
+          final nodeHeight = xmr_ffi.getDaemonBlockChainHeight(walletPointer);
+          final heightChanged = nodeHeight != lastDaemonHeight;
+          if (heightChanged) {
+            eventPort.send({
+              "type": "onNewBlock",
+              "nodeHeight": nodeHeight,
+            });
+          }
+          lastDaemonHeight = nodeHeight;
+
+          final currentSyncingHeight =
+              xmr_ffi.getWalletBlockChainHeight(walletPointer);
+
+          if (currentSyncingHeight >= 0 &&
+              currentSyncingHeight <= nodeHeight &&
+              (heightChanged || currentSyncingHeight != lastSyncHeight)) {
+            eventPort.send({
+              "type": "onSyncingUpdate",
+              "syncHeight": currentSyncingHeight,
+              "nodeHeight": nodeHeight,
+            });
+          }
+          lastSyncHeight = currentSyncingHeight;
+        } catch (error, stack) {
+          eventPort.send({'type': 'onError', 'error': error, 'stack': stack});
         }
-        lastBalanceFull = full;
-        lastBalanceUnlocked = unlocked;
-
-        final nodeHeight = xmr_ffi.getDaemonBlockChainHeight(walletPointer);
-        final heightChanged = nodeHeight != lastDaemonHeight;
-        if (heightChanged) {
-          eventPort.send({
-            "type": "onNewBlock",
-            "nodeHeight": nodeHeight,
-          });
-        }
-        lastDaemonHeight = nodeHeight;
-
-        final currentSyncingHeight =
-            xmr_ffi.getWalletBlockChainHeight(walletPointer);
-
-        if (currentSyncingHeight >= 0 &&
-            currentSyncingHeight <= nodeHeight &&
-            (heightChanged || currentSyncingHeight != lastSyncHeight)) {
-          eventPort.send({
-            "type": "onSyncingUpdate",
-            "syncHeight": currentSyncingHeight,
-            "nodeHeight": nodeHeight,
-          });
-        }
-        lastSyncHeight = currentSyncingHeight;
       });
     }
 
@@ -310,7 +326,7 @@ class Worker {
       FuncName.getTxKey => _getTxKey(args),
       FuncName.getTx => _getTx(args),
       FuncName.getTxs => _getTxs(args),
-      FuncName.getAllTxs => _getAllTxs(args),
+      FuncName.getAllTxs => _getTxs(args),
       FuncName.getAllTxids => _getAllTxids(args),
       FuncName.getOutputs => _getOutputs(args),
       FuncName.exportKeyImages => _exportKeyImages(args),
@@ -775,143 +791,71 @@ String _getTxKey(Map<String, dynamic> args) {
   return xmr_ffi.getTxKey(walletPointer, txid: txid);
 }
 
+List<T> _historyRows<T>(
+  Pointer<Void> wallet, {
+  required bool refresh,
+  required T Function(Pointer<Void>, String) decode,
+  Set<String>? txids,
+}) {
+  final history = xmr_ffi.getTransactionHistoryPointer(wallet);
+  if (refresh) xmr_ffi.refreshTransactionHistory(history);
+  return readHistoryRows(
+    count: xmr_ffi.getTransactionHistoryCount(history),
+    read: (index) {
+      final row = xmr_ffi.getTransactionInfoPointer(history, index: index);
+      if (row == nullptr) {
+        throw StateError('History row is no longer available');
+      }
+      return row;
+    },
+    hash: xmr_ffi.getTransactionInfoHash,
+    decode: decode,
+    txids: txids,
+  );
+}
+
 Map<String, dynamic> _getTx(Map<String, dynamic> args) {
-  final walletPointer = Pointer<Void>.fromAddress(args["wp"] as int);
-  final txid = args["txid"] as String;
-  final refresh = args["refresh"] as bool;
-  final txHistoryPointer = xmr_ffi.getTransactionHistoryPointer(walletPointer);
-
-  if (refresh) {
-    xmr_ffi.refreshTransactionHistory(txHistoryPointer);
-  }
-
-  final infoPointer =
-      xmr_ffi.getTransactionInfoPointerByTxid(txHistoryPointer, txid: txid);
-
-  return {
-    "displayLabel": xmr_ffi.getTransactionInfoLabel(infoPointer),
-    "description": xmr_ffi.getTransactionInfoDescription(infoPointer),
-    "fee": xmr_ffi.getTransactionInfoFee(infoPointer).toString(),
-    "confirmations": xmr_ffi.getTransactionInfoConfirmations(infoPointer),
-    "blockHeight": xmr_ffi.getTransactionInfoBlockHeight(infoPointer),
-    "accountIndex": xmr_ffi.getTransactionInfoAccount(infoPointer),
-    "addressIndexes":
-        xmr_ffi.getTransactionSubaddressIndexes(infoPointer).toList(),
-    "paymentId": xmr_ffi.getTransactionInfoPaymentId(infoPointer),
-    "amount": xmr_ffi.getTransactionInfoAmount(infoPointer).toString(),
-    "isSpend": xmr_ffi.getTransactionInfoIsSpend(infoPointer),
-    "hash": xmr_ffi.getTransactionInfoHash(infoPointer),
-    "key": xmr_ffi.getTxKey(walletPointer, txid: txid),
-    "timeStamp": xmr_ffi.getTransactionInfoTimestamp(infoPointer),
-  };
+  final results = _getTxs({
+    ...args,
+    'txids': [args['txid'] as String],
+  });
+  if (results.isEmpty) throw StateError('Transaction not found');
+  return results.first;
 }
 
 List<Map<String, dynamic>> _getTxs(Map<String, dynamic> args) {
-  final walletPointer = Pointer<Void>.fromAddress(args["wp"] as int);
-  final refresh = args["refresh"] as bool;
-  final txids = args["txids"] as List<String>;
-  final txHistoryPointer = xmr_ffi.getTransactionHistoryPointer(walletPointer);
-
-  if (refresh) {
-    xmr_ffi.refreshTransactionHistory(txHistoryPointer);
-  }
-
-  final List<Map<String, dynamic>> results = [];
-
-  for (final txid in txids) {
-    final infoPointer =
-        xmr_ffi.getTransactionInfoPointerByTxid(txHistoryPointer, txid: txid);
-
-    results.add({
-      "displayLabel": xmr_ffi.getTransactionInfoLabel(infoPointer),
-      "description": xmr_ffi.getTransactionInfoDescription(infoPointer),
-      "fee": xmr_ffi.getTransactionInfoFee(infoPointer).toString(),
-      "confirmations": xmr_ffi.getTransactionInfoConfirmations(infoPointer),
-      "blockHeight": xmr_ffi.getTransactionInfoBlockHeight(infoPointer),
-      "accountIndex": xmr_ffi.getTransactionInfoAccount(infoPointer),
-      "addressIndexes":
-          xmr_ffi.getTransactionSubaddressIndexes(infoPointer).toList(),
-      "paymentId": xmr_ffi.getTransactionInfoPaymentId(infoPointer),
-      "amount": xmr_ffi.getTransactionInfoAmount(infoPointer).toString(),
-      "isSpend": xmr_ffi.getTransactionInfoIsSpend(infoPointer),
-      "hash": xmr_ffi.getTransactionInfoHash(infoPointer),
-      "key": xmr_ffi.getTxKey(walletPointer, txid: txid),
-      "timeStamp": xmr_ffi.getTransactionInfoTimestamp(infoPointer),
-    });
-  }
-
-  return results;
-}
-
-List<Map<String, dynamic>> _getAllTxs(Map<String, dynamic> args) {
-  final walletPointer = Pointer<Void>.fromAddress(args["wp"] as int);
-  final refresh = args["refresh"] as bool;
-  final txHistoryPointer = xmr_ffi.getTransactionHistoryPointer(walletPointer);
-
-  if (refresh) {
-    xmr_ffi.refreshTransactionHistory(txHistoryPointer);
-  }
-
-  final count = xmr_ffi.getTransactionHistoryCount(txHistoryPointer);
-
-  final List<Map<String, dynamic>> results = [];
-
-  final txids = List.generate(
-    count,
-    (index) => xmr_ffi.getTransactionInfoHash(
-      xmr_ffi.getTransactionInfoPointer(
-        txHistoryPointer,
-        index: index,
-      ),
-    ),
-  );
-
-  for (final txid in txids) {
-    final infoPointer =
-        xmr_ffi.getTransactionInfoPointerByTxid(txHistoryPointer, txid: txid);
-
-    results.add({
-      "displayLabel": xmr_ffi.getTransactionInfoLabel(infoPointer),
-      "description": xmr_ffi.getTransactionInfoDescription(infoPointer),
-      "fee": xmr_ffi.getTransactionInfoFee(infoPointer).toString(),
-      "confirmations": xmr_ffi.getTransactionInfoConfirmations(infoPointer),
-      "blockHeight": xmr_ffi.getTransactionInfoBlockHeight(infoPointer),
-      "accountIndex": xmr_ffi.getTransactionInfoAccount(infoPointer),
-      "addressIndexes":
-          xmr_ffi.getTransactionSubaddressIndexes(infoPointer).toList(),
-      "paymentId": xmr_ffi.getTransactionInfoPaymentId(infoPointer),
-      "amount": xmr_ffi.getTransactionInfoAmount(infoPointer).toString(),
-      "isSpend": xmr_ffi.getTransactionInfoIsSpend(infoPointer),
-      "hash": xmr_ffi.getTransactionInfoHash(infoPointer),
-      "key": xmr_ffi.getTxKey(walletPointer, txid: txid),
-      "timeStamp": xmr_ffi.getTransactionInfoTimestamp(infoPointer),
-    });
-  }
-
-  return results;
-}
-
-List<String> _getAllTxids(Map<String, dynamic> args) {
-  final walletPointer = Pointer<Void>.fromAddress(args["wp"] as int);
-  final refresh = args["refresh"] as bool;
-  final txHistoryPointer = xmr_ffi.getTransactionHistoryPointer(walletPointer);
-
-  if (refresh) {
-    xmr_ffi.refreshTransactionHistory(txHistoryPointer);
-  }
-
-  final count = xmr_ffi.getTransactionHistoryCount(txHistoryPointer);
-
-  return List.generate(
-    count,
-    (index) => xmr_ffi.getTransactionInfoHash(
-      xmr_ffi.getTransactionInfoPointer(
-        txHistoryPointer,
-        index: index,
-      ),
-    ),
+  final wallet = Pointer<Void>.fromAddress(args['wp'] as int);
+  final keys = <String, String>{};
+  return _historyRows(
+    wallet,
+    refresh: args['refresh'] as bool,
+    txids: (args['txids'] as List<String>?)?.toSet(),
+    decode: (row, id) => {
+      'displayLabel': xmr_ffi.getTransactionInfoLabel(row),
+      'description': xmr_ffi.getTransactionInfoDescription(row),
+      'fee': xmr_ffi.getTransactionInfoFee(row).toString(),
+      'confirmations': xmr_ffi.getTransactionInfoConfirmations(row),
+      'blockHeight': xmr_ffi.getTransactionInfoBlockHeight(row),
+      'accountIndex': xmr_ffi.getTransactionInfoAccount(row),
+      'addressIndexes': xmr_ffi.getTransactionSubaddressIndexes(row).toList(),
+      'paymentId': xmr_ffi.getTransactionInfoPaymentId(row),
+      'amount': xmr_ffi.getTransactionInfoAmount(row).toString(),
+      'isSpend': xmr_ffi.getTransactionInfoIsSpend(row),
+      'isPoolPending': xmr_ffi.isPoolPending(row),
+      'isFailed': xmr_ffi.isFailed(row),
+      'transfers': xmr_ffi.transactionTransfers(row),
+      'hash': id,
+      'key': keys.putIfAbsent(id, () => xmr_ffi.getTxKey(wallet, txid: id)),
+      'timeStamp': xmr_ffi.getTransactionInfoTimestamp(row),
+    },
   );
 }
+
+List<String> _getAllTxids(Map<String, dynamic> args) => _historyRows(
+      Pointer<Void>.fromAddress(args['wp'] as int),
+      refresh: args['refresh'] as bool,
+      decode: (_, id) => id,
+    );
 
 List<Map<String, dynamic>> _getOutputs(Map<String, dynamic> args) {
   final walletPointer = Pointer<Void>.fromAddress(args["wp"] as int);
@@ -939,6 +883,8 @@ List<Map<String, dynamic>> _getOutputs(Map<String, dynamic> args) {
       if (includeSpent || !spent) {
         final utxo = {
           "address": xmr_ffi.getAddressForCoinsInfo(coinInfoPointer),
+          "accountIndex": xmr_ffi.coinAccount(coinInfoPointer),
+          "addressIndex": xmr_ffi.coinAddressIndex(coinInfoPointer),
           "hash": hash,
           "keyImage": xmr_ffi.getKeyImageForCoinsInfo(coinInfoPointer),
           "value": xmr_ffi.getAmountForCoinsInfo(coinInfoPointer),

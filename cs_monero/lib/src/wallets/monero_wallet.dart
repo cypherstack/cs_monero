@@ -44,14 +44,18 @@ class MoneroWallet extends Wallet {
 
     if (isClosed() || isClosing) return;
     _subscription = _worker.eventStream.listen((data) {
-      Logging.log?.t("Polling event: $data");
-
       if (data is Map) {
         final type = data["type"] as String;
 
         final listeners = getListeners();
 
         switch (type) {
+          case "onError":
+            for (final listener in listeners) {
+              listener.onError
+                  ?.call(data["error"], data["stack"] as StackTrace?);
+            }
+            break;
           case "onBalancesChanged":
             final full = BigInt.from(data["full"] as int);
             final unlocked = BigInt.from(data["unlocked"] as int);
