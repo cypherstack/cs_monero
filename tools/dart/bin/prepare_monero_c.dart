@@ -31,7 +31,11 @@ void main() async {
     );
   }
 
-  for (final name in ['fix-monero-av.patch', 'fix-monero-nettype.patch']) {
+  for (final name in [
+    'fix-monero-av.patch',
+    'fix-monero-nettype.patch',
+    'monero-dispose-transaction.patch',
+  ]) {
     final patch = '$envProjectDir/patches/$name';
     final applied = await Process.run('git', [
       'apply',
