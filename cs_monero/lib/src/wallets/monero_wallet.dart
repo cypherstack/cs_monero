@@ -1063,8 +1063,6 @@ class MoneroWallet extends Wallet {
         sweep: sweep,
       );
 
-  final _pending = Set<PendingTransaction>.identity();
-
   @override
   Future<PendingTransaction> createTxMultiDest({
     required List<Recipient> outputs,
@@ -1104,7 +1102,6 @@ class MoneroWallet extends Wallet {
     if (isClosing || isClosed()) {
       throw StateError('Wallet closed while preparing payment');
     }
-    _pending.add(pending);
     return pending;
   }
 
@@ -1118,15 +1115,12 @@ class MoneroWallet extends Wallet {
 
   Future<bool> _finishTx(PendingTransaction tx, bool broadcast) async {
     final pointer = _getWalletPointer();
-    if (!_pending.remove(tx)) {
-      throw StateError('Draft does not belong to this wallet or was consumed');
-    }
     return _worker.runTask<bool>(
       Task(
         func: FuncName.finishTx,
         args: {
           'wp': pointer,
-          'ptr': tx.pointerAddress,
+          'request': _worker.drafts.take(tx),
           'acc': tx.accountIndex,
           'broadcast': broadcast,
         },
@@ -1261,7 +1255,6 @@ class MoneroWallet extends Wallet {
     try {
       await _subscription?.cancel();
       _subscription = null;
-      _pending.clear();
       await _worker.runTask<void>(
         Task(
           func: FuncName.close,

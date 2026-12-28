@@ -81,6 +81,17 @@ class Task {
   final Map<String, dynamic> args;
 
   Task({required this.func, this.args = const {}});
+
+  bool get invalidatesDrafts => switch (func) {
+        FuncName.initWallet ||
+        FuncName.rescanBlockchainAsync ||
+        FuncName.importKeyImages ||
+        FuncName.freezeOutput ||
+        FuncName.thawOutput ||
+        FuncName.close =>
+          true,
+        _ => false,
+      };
 }
 
 class Result<T> {
@@ -91,7 +102,34 @@ class Result<T> {
   Result({required this.success, this.value, this.error});
 }
 
+/// Keep only capabilities returned to this wallet in the current session.
+/// The worker may process a mutation before Dart sees a prepare response.
+class PendingDrafts {
+  final _requests = Map<PendingTransaction, String>.identity();
+  int _epoch = 0;
+  int get epoch => _epoch;
+
+  void before(Task task) {
+    if (!task.invalidatesDrafts) return;
+    _epoch++;
+    _requests.clear();
+  }
+
+  void register(PendingTransaction tx, int epoch, String request) {
+    if (epoch != _epoch) {
+      throw StateError('Wallet changed while preparing payment');
+    }
+    _requests[tx] = request;
+  }
+
+  String take(PendingTransaction tx) =>
+      _requests.remove(tx) ??
+      (throw StateError('Draft is foreign, expired or already consumed'));
+}
+
 class Worker {
+  final drafts = PendingDrafts();
+
   final SendPort _commands;
   final ReceivePort _responses;
   final ReceivePort _events;
@@ -118,11 +156,17 @@ class Worker {
   }
 
   Future<T> runTask<T>(Task task) async {
+    drafts.before(task);
+    final epoch = drafts.epoch;
     final completer = Completer<T>.sync();
     _activeRequests[task.id] = completer;
     _commands.send(task);
 
-    return await completer.future;
+    final value = await completer.future;
+    if (task.func == FuncName.createTransaction) {
+      drafts.register(value as PendingTransaction, epoch, task.id);
+    }
+    return value;
   }
 
   void _handleResponsesFromIsolate(dynamic message) {
@@ -250,6 +294,15 @@ class Worker {
         try {
           final dynamic result;
 
+          // Retire the old native handles even if the requested change fails.
+          // A request ID remains unique when wallet2 reuses a pointer address.
+          if (message.invalidatesDrafts) {
+            final wallet = Pointer<Void>.fromAddress(message.args['wp'] as int);
+            for (final draft in _drafts.values) {
+              xmr_ffi.disposeTransaction(wallet, draft.pointer);
+            }
+            _drafts.clear();
+          }
           switch (message.func) {
             case FuncName.startPolling:
               startPolling(
@@ -272,6 +325,8 @@ class Worker {
               syncing = false;
               break;
             case FuncName.initWallet:
+            case FuncName.importKeyImages:
+            case FuncName.rescanBlockchainAsync:
             case FuncName.createAccount:
             case FuncName.createSubaddress:
             case FuncName.setSubaddressLabel:
@@ -298,6 +353,14 @@ class Worker {
                   lastDaemonHeight = lastSyncHeight = null;
                 }
               } finally {
+                if (message.func == FuncName.finishTx) {
+                  // A failed refresh barrier can prevent _finishTx from
+                  // consuming the handle already surrendered by the caller.
+                  final leftover = _drafts.remove(message.args['request']);
+                  if (leftover != null) {
+                    xmr_ffi.disposeTransaction(wallet, leftover.pointer);
+                  }
+                }
                 if (syncing) {
                   xmr_ffi.startWalletRefresh(wallet);
                   refreshMayBeRunning = true;
@@ -399,7 +462,7 @@ class Worker {
       FuncName.importKeyImages => _importKeyImages(args),
       FuncName.freezeOutput => _setFrozen(args, true),
       FuncName.thawOutput => _setFrozen(args, false),
-      FuncName.createTransaction => _createTransaction(args),
+      FuncName.createTransaction => _createTransaction(task.id, args),
       FuncName.finishTx => _finishTx(args),
       FuncName.signMessage => _signMessage(args),
       FuncName.verifyMessage => _verifyMessage(args),
@@ -1019,9 +1082,9 @@ void _setFrozen(Map<String, dynamic> args, bool frozen) {
 
 // Every worker isolate owns exactly one wallet. Keep its live native drafts
 // here until commit, cancellation, or close, including a close during prepare.
-final _drafts = <int, int>{};
+final _drafts = <String, ({Pointer<Void> pointer, int account})>{};
 
-PendingTransaction _createTransaction(Map<String, dynamic> args) {
+PendingTransaction _createTransaction(String id, Map<String, dynamic> args) {
   final wallet = Pointer<Void>.fromAddress(args['wp'] as int);
   final outputs = args['outputs'] as List<Recipient>;
   final account = args['acc'] as int;
@@ -1087,7 +1150,7 @@ PendingTransaction _createTransaction(Map<String, dynamic> args) {
     if (sweep && amount != BigInt.zero && tx.amount + tx.fee != amount) {
       throw StateError('Prepared sweep differs from requested amount');
     }
-    _drafts[ptr.address] = account;
+    _drafts[id] = (pointer: ptr, account: account);
     return tx;
   } catch (_) {
     xmr_ffi.disposeTransaction(wallet, ptr);
@@ -1097,9 +1160,10 @@ PendingTransaction _createTransaction(Map<String, dynamic> args) {
 
 bool _finishTx(Map<String, dynamic> args) {
   final wallet = Pointer<Void>.fromAddress(args['wp'] as int);
-  final ptr = Pointer<Void>.fromAddress(args['ptr'] as int);
-  final source = _drafts.remove(ptr.address);
-  if (source == null) throw StateError('Draft is no longer available');
+  final draft = _drafts.remove(args['request']);
+  if (draft == null) throw StateError('Draft is no longer available');
+  final ptr = draft.pointer;
+  final source = draft.account;
   try {
     if (!(args['broadcast'] as bool)) return false;
     if (source != args['acc'] || source >= xmr_ffi.accountCount(wallet)) {
@@ -1179,13 +1243,6 @@ void _close(Map<String, dynamic> args) {
   final walletPointer = Pointer<Void>.fromAddress(args["wp"] as int);
   final save = args["save"] as bool;
 
-  for (final address in _drafts.keys) {
-    xmr_ffi.disposeTransaction(
-      walletPointer,
-      Pointer<Void>.fromAddress(address),
-    );
-  }
-  _drafts.clear();
   if (!xmr_wm_ffi.closeWallet(wmPointer, walletPointer, save)) {
     throw StateError("Could not close wallet");
   }
