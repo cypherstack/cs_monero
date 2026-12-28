@@ -21,12 +21,8 @@ String get _libName {
   }
 }
 
-FfiMoneroC? _cachedBindings;
-FfiMoneroC get bindings => _cachedBindings ??= FfiMoneroC(
-      DynamicLibrary.open(
-        _libName,
-      ),
-    );
+final nativeLibrary = DynamicLibrary.open(_libName);
+final bindings = FfiMoneroC(nativeLibrary);
 
 final defaultSeparatorStr = ";";
 final defaultSeparator = defaultSeparatorStr.toNativeUtf8().cast<Char>();

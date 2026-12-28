@@ -20,19 +20,22 @@ class MoneroWallet extends Wallet {
 
   int? _walletPointer;
   int _getWalletPointer() {
-    if (_walletPointer == null) {
-      throw Exception(
-        "MoneroWallet was closed!",
-      );
+    if (_walletPointer == null || isClosing) {
+      throw StateError('Wallet is closed or closing');
     }
     return _walletPointer!;
   }
 
   StreamSubscription<dynamic>? _subscription;
+  int _listenerGeneration = 0;
 
   @override
   Future<void> startListeners() async {
-    await stopListeners();
+    if (_subscription != null) return;
+    if (pollingInterval.inSeconds < 1) {
+      throw ArgumentError('Polling interval must be at least one second');
+    }
+    final generation = ++_listenerGeneration;
 
     await _worker.runTask<bool>(
       Task(
@@ -44,15 +47,21 @@ class MoneroWallet extends Wallet {
       ),
     );
 
+    if (isClosed() || isClosing || generation != _listenerGeneration) return;
     _subscription = _worker.eventStream.listen((data) {
-      Logging.log?.t("Polling event: $data");
-
+      if (generation != _listenerGeneration) return;
       if (data is Map) {
         final type = data["type"] as String;
 
         final listeners = getListeners();
 
         switch (type) {
+          case "onError":
+            for (final listener in listeners) {
+              listener.onError
+                  ?.call(data["error"], data["stack"] as StackTrace?);
+            }
+            break;
           case "onBalancesChanged":
             final full = BigInt.from(data["full"] as int);
             final unlocked = BigInt.from(data["unlocked"] as int);
@@ -89,17 +98,13 @@ class MoneroWallet extends Wallet {
 
   @override
   Future<void> stopListeners() async {
-    await _subscription?.cancel();
+    if (isClosed() || isClosing) return;
+    _listenerGeneration++;
+    final subscription = _subscription;
     _subscription = null;
-    await _worker.runTask<bool>(
-      Task(
-        func: FuncName.stopPolling,
-        args: {
-          "wallet": _getWalletPointer(),
-          "seconds": pollingInterval.inSeconds,
-        },
-      ),
-    );
+    final stopped = _worker.runTask<bool>(Task(func: FuncName.stopPolling));
+    await subscription?.cancel();
+    await stopped;
   }
 
   // ===========================================================================
@@ -733,9 +738,8 @@ class MoneroWallet extends Wallet {
   Future<Address> getAddress({
     int accountIndex = 0,
     int addressIndex = 0,
-  }) async {
-    final address = Address(
-      value: await _worker.runTask(
+  }) =>
+      _worker.runTask(
         Task(
           func: FuncName.getAddress,
           args: {
@@ -744,13 +748,7 @@ class MoneroWallet extends Wallet {
             "acc": accountIndex,
           },
         ),
-      ),
-      account: accountIndex,
-      index: addressIndex,
-    );
-
-    return address;
-  }
+      );
 
   @override
   Future<int> getDaemonHeight() => _worker.runTask(
@@ -854,74 +852,53 @@ class MoneroWallet extends Wallet {
         ),
       );
 
-  // @override
-  // List<Account> getAccounts({bool includeSubaddresses = false, String? tag}) {
-  //   final accountsCount =
-  //       monero.Wallet_numSubaddressAccounts(_getWalletPointer());
-  //   final accountsPointer =
-  //       monero.Wallet_subaddressAccount(_getWalletPointer());
-  //   final accountsSize = monero.AddressBook_getAll_size(accountsPointer);
-  //
-  //   print("accountsSize: $accountsSize");
-  //   print("accountsCount: $accountsCount");
-  //
-  //   final List<Account> accounts = [];
-  //
-  //   for (int i = 0; i < accountsCount; i++) {
-  //     final primaryAddress = getAddress(accountIndex: i, addressIndex: 0);
-  //     final List<Address> subAddresses = [];
-  //
-  //     if (includeSubaddresses) {
-  //       final subaddressCount = monero.Wallet_numSubaddresses(
-  //         _getWalletPointer(),
-  //         accountIndex: i,
-  //       );
-  //       for (int j = 0; j < subaddressCount; j++) {
-  //         final address = getAddress(accountIndex: i, addressIndex: j);
-  //         subAddresses.add(address);
-  //       }
-  //     }
-  //
-  //     final account = Account(
-  //       index: i,
-  //       primaryAddress: primaryAddress.value,
-  //       balance: BigInt.from(getBalance(accountIndex: i)),
-  //       unlockedBalance: BigInt.from(getUnlockedBalance(accountIndex: i)),
-  //       subaddresses: subAddresses,
-  //     );
-  //
-  //     accounts.add(account);
-  //   }
-  //
-  //   return accounts;
-  //
-  //   // throw UnimplementedError("TODO");
-  // }
-  //
-  // @override
-  // Account getAccount(int accountIdx, {bool includeSubaddresses = false}) {
-  //   throw UnimplementedError("TODO");
-  // }
-  //
-  // @override
-  // void createAccount({String? label}) {
-  //   monero.Wallet_addSubaddressAccount(_getWalletPointer(), label: label ?? "");
-  // }
-  //
-  // @override
-  // void setAccountLabel(int accountIdx, String label) {
-  //   throw UnimplementedError("TODO");
-  // }
-  //
-  // @override
-  // void setSubaddressLabel(int accountIdx, int addressIdx, String label) {
-  //   monero.Wallet_setSubaddressLabel(
-  //     _getWalletPointer(),
-  //     accountIndex: accountIdx,
-  //     addressIndex: addressIdx,
-  //     label: label,
-  //   );
-  // }
+  @override
+  Future<List<Account>> getAccounts() => _worker.runTask(
+        Task(func: FuncName.getAccounts, args: {"wp": _getWalletPointer()}),
+      );
+
+  @override
+  Future<Account> createAccount({String label = ''}) => _worker.runTask(
+        Task(
+          func: FuncName.createAccount,
+          args: {"wp": _getWalletPointer(), "label": label},
+        ),
+      );
+
+  @override
+  Future<void> setAccountLabel(int accountIndex, String label) =>
+      setSubaddressLabel(accountIndex, 0, label);
+
+  @override
+  Future<Address> createSubaddress(int accountIndex, {String label = ''}) =>
+      _worker.runTask(
+        Task(
+          func: FuncName.createSubaddress,
+          args: {
+            "wp": _getWalletPointer(),
+            "acc": accountIndex,
+            "label": label,
+          },
+        ),
+      );
+
+  @override
+  Future<void> setSubaddressLabel(
+    int accountIndex,
+    int addressIndex,
+    String label,
+  ) =>
+      _worker.runTask(
+        Task(
+          func: FuncName.setSubaddressLabel,
+          args: {
+            "wp": _getWalletPointer(),
+            "acc": accountIndex,
+            "idx": addressIndex,
+            "label": label,
+          },
+        ),
+      );
 
   @override
   Future<String> getTxKey(String txid) => _worker.runTask(
@@ -1076,49 +1053,15 @@ class MoneroWallet extends Wallet {
     List<Output>? preferredInputs,
     String paymentId = "",
     bool sweep = false,
-  }) async {
-    final List<String>? processedInputs;
-    if (preferredInputs != null) {
-      processedInputs = await checkAndProcessInputs(
-        inputs: preferredInputs,
-        sendAmount: output.amount,
+  }) =>
+      createTxMultiDest(
+        outputs: [output],
+        priority: priority,
+        accountIndex: accountIndex,
+        preferredInputs: preferredInputs,
+        paymentId: paymentId,
         sweep: sweep,
       );
-    } else {
-      processedInputs = null;
-    }
-    final inputsToUse = preferredInputs ?? <Output>[];
-
-    try {
-      final pending = await _worker.runTask<Map<String, dynamic>>(
-        Task(
-          func: FuncName.createTransaction,
-          args: {
-            "wp": _getWalletPointer(),
-            "addr": output.address,
-            "amt": output.amount.toInt(),
-            "acc": accountIndex,
-            "prio": priority.value,
-            "pid": paymentId,
-            "sweep": sweep,
-            "kis": inputsToUse.map((e) => e.keyImage).toList(),
-          },
-        ),
-      );
-
-      return PendingTransaction(
-        amount: BigInt.from(pending["amount"] as int),
-        fee: BigInt.from(pending["fee"] as int),
-        txids: pending["txids"] as List<String>,
-        hexes: pending["hexes"] as List<String>,
-        pointerAddress: pending["pointerAddress"] as int,
-      );
-    } finally {
-      if (processedInputs != null) {
-        await postProcessInputs(keyImages: processedInputs);
-      }
-    }
-  }
 
   @override
   Future<PendingTransaction> createTxMultiDest({
@@ -1129,61 +1072,61 @@ class MoneroWallet extends Wallet {
     List<Output>? preferredInputs,
     bool sweep = false,
   }) async {
-    final List<String>? processedInputs;
-    if (preferredInputs != null) {
-      processedInputs = await checkAndProcessInputs(
-        inputs: preferredInputs,
-        sendAmount: outputs.map((e) => e.amount).fold(
-              BigInt.zero,
-              (p, e) => p + e,
-            ),
-        sweep: sweep,
-      );
-    } else {
-      processedInputs = null;
+    if (outputs.isEmpty || (sweep && outputs.length != 1)) {
+      throw ArgumentError('Invalid number of destinations');
     }
-    final inputsToUse = preferredInputs ?? <Output>[];
-
-    try {
-      final pending = await _worker.runTask<Map<String, dynamic>>(
-        Task(
-          func: FuncName.createTransactionMultiDest,
-          args: {
-            "wp": _getWalletPointer(),
-            "addrs": outputs.map((e) => e.address).toList(),
-            "amts": outputs.map((e) => e.amount.toInt()).toList(),
-            "acc": accountIndex,
-            "prio": priority.value,
-            "pid": paymentId,
-            "sweep": sweep,
-            "kis": inputsToUse.map((e) => e.keyImage).toList(),
-          },
-        ),
-      );
-
-      return PendingTransaction(
-        amount: BigInt.from(pending["amount"] as int),
-        fee: BigInt.from(pending["fee"] as int),
-        txids: pending["txids"] as List<String>,
-        hexes: pending["hexes"] as List<String>,
-        pointerAddress: pending["pointerAddress"] as int,
-      );
-    } finally {
-      if (processedInputs != null) {
-        await postProcessInputs(keyImages: processedInputs);
+    for (final output in outputs) {
+      if (output.address.isEmpty ||
+          output.address.contains(';') ||
+          output.address.contains('\x00') ||
+          output.amount.isNegative ||
+          !output.amount.isValidInt ||
+          (output.amount == BigInt.zero && !sweep)) {
+        throw ArgumentError('Invalid destination or amount');
       }
     }
+    final pending = await _worker.runTask<PendingTransaction>(
+      Task(
+        func: FuncName.createTransaction,
+        args: {
+          'wp': _getWalletPointer(),
+          'outputs': outputs,
+          'acc': accountIndex,
+          'prio': priority.value,
+          'pid': paymentId,
+          'sweep': sweep,
+          'inputs': preferredInputs,
+        },
+      ),
+    );
+    if (isClosing || isClosed()) {
+      throw StateError('Wallet closed while preparing payment');
+    }
+    return pending;
   }
 
   @override
-  Future<bool> commitTx(PendingTransaction tx) => _worker.runTask(
-        Task(
-          func: FuncName.commitTx,
-          args: {
-            "ptr": tx.pointerAddress,
-          },
-        ),
-      );
+  Future<bool> commitTx(PendingTransaction tx) => _finishTx(tx, true);
+
+  @override
+  Future<void> discardTx(PendingTransaction tx) async {
+    await _finishTx(tx, false);
+  }
+
+  Future<bool> _finishTx(PendingTransaction tx, bool broadcast) async {
+    final pointer = _getWalletPointer();
+    return _worker.runTask<bool>(
+      Task(
+        func: FuncName.finishTx,
+        args: {
+          'wp': pointer,
+          'request': _worker.drafts.take(tx),
+          'acc': tx.accountIndex,
+          'broadcast': broadcast,
+        },
+      ),
+    );
+  }
 
   @override
   Future<String> signMessage(
@@ -1299,27 +1242,35 @@ class MoneroWallet extends Wallet {
         ),
       );
 
-  // TODO probably get rid of this. Not a good API/Design
-  bool isClosing = false;
-  @override
-  Future<void> close({bool save = false}) async {
-    if (isClosed() || isClosing) return;
-    isClosing = true;
-    await stopSyncing();
-    await stopListeners();
+  Future<void>? _closing;
+  bool get isClosing => _closing != null && !isClosed();
 
-    await _worker.runTask<void>(
-      Task(
-        func: FuncName.close,
-        args: {
-          "wm": _walletManagerPointerAddress,
-          "wp": _getWalletPointer(),
-          "save": save,
-        },
-      ),
-    );
-    _walletPointer = null;
-    isClosing = false;
+  @override
+  Future<void> close({bool save = false}) => _closing ??= _close(save);
+
+  Future<void> _close(bool save) async {
+    final pointer = _getWalletPointer();
+    stopAutoSaving();
+    _listenerGeneration++;
+    try {
+      await _subscription?.cancel();
+      _subscription = null;
+      await _worker.runTask<void>(
+        Task(
+          func: FuncName.close,
+          args: {
+            "wm": _walletManagerPointerAddress,
+            "wp": pointer,
+            "save": save,
+          },
+        ),
+      );
+      _walletPointer = null;
+      _worker.dispose();
+    } catch (_) {
+      _closing = null;
+      rethrow;
+    }
   }
 
   @override

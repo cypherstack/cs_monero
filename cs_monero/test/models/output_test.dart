@@ -5,6 +5,8 @@ void main() {
   group("$Output", () {
     test("should create an Output instance with correct properties", () {
       final output = Output(
+        accountIndex: 2,
+        addressIndex: 4,
         address: "SomeProbablyValidAddressString...",
         hash: "SomeProbablyValidHash...",
         keyImage: "SomeProbablyValidKeyImageString...",
@@ -34,6 +36,8 @@ void main() {
     test("copyWithFrozen updates isFrozen while retaining other properties",
         () {
       final output = Output(
+        accountIndex: 2,
+        addressIndex: 4,
         address: "SomeProbablyValidAddressString...",
         hash: "SomeProbablyValidHash...",
         keyImage: "SomeProbablyValidKeyImageString...",
@@ -51,6 +55,8 @@ void main() {
 
       expect(updatedOutput.isFrozen, true);
       expect(updatedOutput.address, output.address);
+      expect(updatedOutput.accountIndex, 2);
+      expect(updatedOutput.addressIndex, 4);
       expect(updatedOutput.hash, output.hash);
       expect(updatedOutput.keyImage, output.keyImage);
       expect(updatedOutput.value, output.value);

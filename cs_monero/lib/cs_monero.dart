@@ -9,6 +9,7 @@ export 'src/enums/network.dart';
 export 'src/enums/transaction_priority.dart';
 export 'src/logging.dart';
 export 'src/mnemonics/mnemonics.dart';
+export 'src/models/account.dart';
 export 'src/models/address.dart';
 export 'src/models/output.dart';
 export 'src/models/pending_transaction.dart';

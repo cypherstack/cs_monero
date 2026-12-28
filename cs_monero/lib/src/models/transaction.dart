@@ -13,6 +13,9 @@ class Transaction {
     required this.paymentId,
     required this.amount,
     required this.isSpend,
+    this.isPoolPending = false,
+    this.isFailed = false,
+    this.transfers = const [],
     required this.hash,
     required this.key,
     required this.timeStamp,
@@ -54,6 +57,14 @@ class Transaction {
   /// Flag indicating whether this transaction is a spend transaction.
   final bool isSpend;
 
+  /// Exact flags returned by wallet2. [isPending] also covers mined
+  /// transactions that have yet to reach the minimum confirmation count.
+  final bool isPoolPending;
+  final bool isFailed;
+
+  /// Outgoing destinations as retained by wallet2, if available.
+  final List<Recipient> transfers;
+
   /// The timestamp of when this transaction was created or recorded.
   final DateTime timeStamp;
 
@@ -67,10 +78,11 @@ class Transaction {
   final MinConfirms minConfirms;
 
   /// Flag indicating whether the transaction is confirmed.
-  bool get isConfirmed => !isPending;
+  bool get isConfirmed => !isFailed && !isPending;
 
   /// Flag indicating whether the transaction is pending (i.e., not yet confirmed).
-  bool get isPending => confirmations < minConfirms.value;
+  bool get isPending =>
+      !isFailed && (isPoolPending || confirmations < minConfirms.value);
 
   Map<String, dynamic> toMap() {
     return {
@@ -84,11 +96,31 @@ class Transaction {
       'paymentId': paymentId,
       'amount': amount.toString(), // BigInt as string
       'isSpend': isSpend,
+      'isPoolPending': isPoolPending,
+      'isFailed': isFailed,
+      'transfers': [
+        for (final t in transfers)
+          {'address': t.address, 'amount': t.amount.toString()},
+      ],
       'hash': hash,
       'key': key,
       'timeStamp': timeStamp.toIso8601String(), // DateTime as ISO string
       'minConfirms': minConfirms.value,
     };
+  }
+
+  static List<Recipient> _transfers(Map<String, dynamic> map) {
+    final entries = map['transfers'] as List?;
+    if (entries == null) return const [];
+    return entries
+        .cast<Map<String, dynamic>>()
+        .map(
+          (t) => Recipient(
+            address: t['address'] as String,
+            amount: BigInt.parse(t['amount'] as String),
+          ),
+        )
+        .toList(growable: false);
   }
 
   static Transaction fromMap(Map<String, dynamic> map) {
@@ -103,6 +135,9 @@ class Transaction {
       paymentId: map['paymentId'] as String,
       amount: BigInt.parse(map['amount'] as String),
       isSpend: map['isSpend'] as bool,
+      isPoolPending: map['isPoolPending'] as bool? ?? false,
+      isFailed: map['isFailed'] as bool? ?? false,
+      transfers: _transfers(map),
       hash: map['hash'] as String,
       key: map['key'] as String,
       timeStamp: DateTime.parse(map['timeStamp'] as String),
@@ -123,6 +158,9 @@ class Transaction {
       paymentId: map['paymentId'] as String,
       amount: BigInt.parse(map['amount'] as String),
       isSpend: map['isSpend'] as bool,
+      isPoolPending: map['isPoolPending'] as bool? ?? false,
+      isFailed: map['isFailed'] as bool? ?? false,
+      transfers: _transfers(map),
       hash: map['hash'] as String,
       key: map['key'] as String,
       timeStamp: DateTime.fromMillisecondsSinceEpoch(

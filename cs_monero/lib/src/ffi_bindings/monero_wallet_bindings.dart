@@ -210,21 +210,6 @@ Pointer<Void> getTransactionInfoPointer(
   );
 }
 
-Pointer<Void> getTransactionInfoPointerByTxid(
-  Pointer<Void> txHistoryPointer, {
-  required String txid,
-}) {
-  final txidPointer = txid.toNativeUtf8().cast<Char>();
-  try {
-    return bindings.MONERO_TransactionHistory_transactionById(
-      txHistoryPointer,
-      txidPointer,
-    );
-  } finally {
-    calloc.free(txidPointer);
-  }
-}
-
 // =============================================================================
 // ============== Transactions =================================================
 
@@ -390,10 +375,6 @@ void refreshCoins(Pointer<Void> coinsPointer) {
 
 int getCoinsCount(Pointer<Void> coinsPointer) {
   return bindings.MONERO_Coins_count(coinsPointer);
-}
-
-int getAllCoinsSize(Pointer<Void> coinsPointer) {
-  return bindings.MONERO_Coins_getAll_size(coinsPointer);
 }
 
 Pointer<Void> getCoinInfoPointer(Pointer<Void> coinsPointer, int index) {
@@ -679,8 +660,10 @@ Set<int> getTransactionSubaddressIndexes(Pointer<Void> txInfoPointer) {
     txInfoPointer,
     defaultSeparator,
   ).cast<Utf8>();
+  // monero_c's set overload returns a string literal for an empty set.
+  if (stringPointer.cast<Uint8>().value == 0) return {};
   final indexesString = convertAndFree(stringPointer);
-  final indexes = indexesString.split(", ").map(int.parse);
+  final indexes = indexesString.split(RegExp(r"[,;]\s*")).map(int.parse);
   return indexes.toSet();
 }
 
@@ -728,3 +711,102 @@ int amountFromString(String amount) {
     calloc.free(amountPointer);
   }
 }
+
+int accountCount(Pointer<Void> wallet) =>
+    bindings.MONERO_Wallet_numSubaddressAccounts(wallet);
+
+int addressCount(Pointer<Void> wallet, int account) =>
+    bindings.MONERO_Wallet_numSubaddresses(wallet, account);
+
+String addressLabel(Pointer<Void> wallet, int account, int index) =>
+    convertAndFree(
+      bindings.MONERO_Wallet_getSubaddressLabel(wallet, account, index)
+          .cast<Utf8>(),
+    );
+
+void _withLabel(String label, void Function(Pointer<Char>) action) {
+  if (label.contains('\x00')) {
+    throw ArgumentError('Labels cannot contain null bytes');
+  }
+  final data = label.toNativeUtf8();
+  try {
+    action(data.cast<Char>());
+  } finally {
+    calloc.free(data);
+  }
+}
+
+void addAccount(Pointer<Void> wallet, String label) => _withLabel(
+      label,
+      (p) => bindings.MONERO_Wallet_addSubaddressAccount(wallet, p),
+    );
+
+void addSubaddress(Pointer<Void> wallet, int account, String label) =>
+    _withLabel(
+      label,
+      (p) => bindings.MONERO_Wallet_addSubaddress(wallet, account, p),
+    );
+
+void setAddressLabel(
+  Pointer<Void> wallet,
+  int account,
+  int index,
+  String label,
+) =>
+    _withLabel(
+      label,
+      (p) =>
+          bindings.MONERO_Wallet_setSubaddressLabel(wallet, account, index, p),
+    );
+
+int coinAccount(Pointer<Void> info) =>
+    bindings.MONERO_CoinsInfo_subaddrAccount(info);
+
+int coinAddressIndex(Pointer<Void> info) =>
+    bindings.MONERO_CoinsInfo_subaddrIndex(info);
+
+bool isPoolPending(Pointer<Void> info) =>
+    bindings.MONERO_TransactionInfo_isPending(info);
+
+bool isFailed(Pointer<Void> info) =>
+    bindings.MONERO_TransactionInfo_isFailed(info);
+
+List<Map<String, String>> transactionTransfers(Pointer<Void> info) =>
+    List.generate(
+      bindings.MONERO_TransactionInfo_transfers_count(info),
+      (index) => {
+        'address': convertAndFree(
+          bindings.MONERO_TransactionInfo_transfers_address(info, index)
+              .cast<Utf8>(),
+        ),
+        'amount': bindings.MONERO_TransactionInfo_transfers_amount(info, index)
+            .toString(),
+      },
+      growable: false,
+    );
+
+int pendingCount(Pointer<Void> pending) =>
+    bindings.MONERO_PendingTransaction_txCount(pending);
+
+List<int> pendingAccounts(Pointer<Void> pending) {
+  // The pinned vector helper does not terminate an empty vector.
+  if (pendingCount(pending) == 0) return const [];
+  final raw = convertAndFree(
+    bindings.MONERO_PendingTransaction_subaddrAccount(
+      pending,
+      defaultSeparator,
+    ).cast<Utf8>(),
+  );
+  return raw.split(defaultSeparatorStr).map(int.parse).toList(growable: false);
+}
+
+// The original 1.3.0 libraries do not expose wallet2's destructor. Keep this
+// lookup optional until all platforms ship it. MONERO_free only frees buffers.
+const _disposeSymbol = 'MONERO_Wallet_disposeTransaction';
+final _dispose = nativeLibrary.providesSymbol(_disposeSymbol)
+    ? nativeLibrary.lookupFunction<Void Function(Pointer<Void>, Pointer<Void>),
+        void Function(Pointer<Void>, Pointer<Void>)>(_disposeSymbol)
+    : null;
+
+void disposeTransaction(Pointer<Void> wallet, Pointer<Void> pending) =>
+    _dispose?.call(wallet, pending);

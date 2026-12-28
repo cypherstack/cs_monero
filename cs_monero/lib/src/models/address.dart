@@ -14,12 +14,16 @@ class Address {
   /// [index] is the subaddress index within the specified account.
   Address({
     required this.value,
+    this.label = '',
     required this.account,
     required this.index,
   }) : assert(!account.isNegative && !index.isNegative);
 
   /// The actual Monero (or Wownero) address string.
   final String value;
+
+  /// Registered address label. Empty for an unlabeled or derived address.
+  final String label;
 
   /// The account index in the Monero (or Wownero) wallet where this address is
   /// located.

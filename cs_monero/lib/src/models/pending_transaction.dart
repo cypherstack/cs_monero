@@ -6,6 +6,7 @@ import 'dart:ffi';
 class PendingTransaction {
   PendingTransaction({
     required this.amount,
+    this.accountIndex = -1,
     required this.fee,
     required this.txids,
     required this.hexes,
@@ -27,6 +28,10 @@ class PendingTransaction {
   /// The total amount in atomic units being transferred across all transactions.
   /// Does not include the [fee].
   final BigInt amount;
+
+  /// Verified native source for all split transactions. -1 for an unbound
+  /// legacy instance, which a wallet cannot commit.
+  final int accountIndex;
 
   /// The total fee in atomic units across all transactions.
   final BigInt fee;
