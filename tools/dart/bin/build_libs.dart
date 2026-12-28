@@ -19,22 +19,11 @@ void main(List<String> args) async {
     throw ArgumentError(args.first);
   }
 
-  final moneroCDir = Directory(envMoneroCDir);
-  if (!moneroCDir.existsSync()) {
-    l("Did not find monero_c. Calling prepare_monero_c.dart...");
-    await runAsync(
-      "dart",
-      [
-        "$envToolsDir"
-            "${Platform.pathSeparator}dart"
-            "${Platform.pathSeparator}bin"
-            "${Platform.pathSeparator}prepare_monero_c.dart",
-      ],
-    );
-  }
+  // A cached checkout may predate one of our patches.
+  await runAsync('dart', ['$envToolsDir/dart/bin/prepare_monero_c.dart']);
 
   final thisDir = Directory.current;
-  Directory.current = moneroCDir;
+  Directory.current = envMoneroCDir;
 
   final nProc = _getNProc(platform);
   final triples = _getTriples(platform);
@@ -101,7 +90,6 @@ void main(List<String> args) async {
       final triple = _getTriples(platform).first;
 
       final String xmrDylib;
-      final String wowDylib;
       if (platform == "ios") {
         xmrDylib = "$envMoneroCDir"
             "${Platform.pathSeparator}release"
